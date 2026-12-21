@@ -22,6 +22,8 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:synchronized/synchronized.dart';
 
 import '../view_painter.dart';
+import 'view/pinch_log_stub.dart'
+    if (dart.library.io) 'view/pinch_log_io.dart';
 
 part 'view/canvas.dart';
 part 'view/content.dart';
