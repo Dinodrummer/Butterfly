@@ -28,7 +28,8 @@ class PasteAction extends Action<PasteIntent> {
     if (state is! DocumentLoadSuccess) return;
     final importService = context.read<ImportService>();
     try {
-      importService.importClipboard(state.data).then((e) => e?.submit());
+      final result = await importService.importClipboard(state.data);
+      await result?.submit();
     } catch (_) {}
   }
 }

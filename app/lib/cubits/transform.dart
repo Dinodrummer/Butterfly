@@ -22,6 +22,7 @@ const kMaxZoom = 10.0;
 const kRoundPrecision = 3;
 const kDrag = 0.001;
 const kBoundsSnapBackDuration = 0.18;
+const kRotationSnapToZeroRadians = 2.5 * pi / 180;
 
 @freezed
 class const FrictionState(
@@ -375,9 +376,11 @@ class TransformCubit(double pixelRatio, [Offset? position])
   CameraTransform _clampTransform({
     required CameraTransform transform,
     required EditorRuntimeContext runtime,
+    Area? currentArea,
   }) {
     final bounds = calculateViewportBounds(
       runtime: runtime,
+      currentArea: currentArea,
       customTransform: transform,
     );
     if (bounds == null) return transform;
@@ -579,6 +582,7 @@ class TransformCubit(double pixelRatio, [Offset? position])
     required EditorRuntimeContext runtime,
     Offset cursor = .zero,
     bool force = false,
+    Area? currentArea,
   }) {
     final locks = runtime.viewCubit.state.locks;
     if (locks.lockZoom && !force) {
@@ -592,7 +596,11 @@ class TransformCubit(double pixelRatio, [Offset? position])
       return;
     }
     final transform = state.withSize(state.size * delta, cursor);
-    final clamped = _clampTransform(transform: transform, runtime: runtime);
+    final clamped = _clampTransform(
+      transform: transform,
+      runtime: runtime,
+      currentArea: currentArea,
+    );
     teleport(clamped.position, clamped.size);
   }
 
@@ -605,6 +613,15 @@ class TransformCubit(double pixelRatio, [Offset? position])
     if (delta == 0 || (runtime.viewCubit.state.locks.lockRotation && !force)) {
       return;
     }
+    if (!force) {
+      final normalized = (state.rotation + delta + pi) % (2 * pi) - pi;
+      if (normalized.abs() <= kRotationSnapToZeroRadians) {
+        if (state.rotation != 0) {
+          emit(state.withRotation(0, cursor));
+        }
+        return;
+      }
+    }
     rotate(delta, cursor);
   }
 
@@ -613,6 +630,7 @@ class TransformCubit(double pixelRatio, [Offset? position])
     required EditorRuntimeContext runtime,
     Offset cursor = .zero,
     bool force = false,
+    Area? currentArea,
   }) {
     final locks = runtime.viewCubit.state.locks;
     if (locks.lockZoom && !force) return;
@@ -623,6 +641,7 @@ class TransformCubit(double pixelRatio, [Offset? position])
     final transform = _clampTransform(
       transform: state.withSize(size, cursor),
       runtime: runtime,
+      currentArea: currentArea,
     );
     teleport(transform.position, transform.size);
   }

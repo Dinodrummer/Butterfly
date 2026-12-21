@@ -24,6 +24,8 @@ import 'package:collection/collection.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:html/parser.dart' as html_parser;
+import 'package:http/http.dart' as http;
 import 'package:lw_file_system/lw_file_system.dart';
 import 'package:lw_sysapi/lw_sysapi.dart';
 import 'package:material_leap/material_leap.dart';
@@ -38,6 +40,8 @@ import '../dialogs/export/batch.dart';
 import '../dialogs/import/pages.dart';
 import '../helpers/element.dart';
 import '../helpers/rect.dart';
+import 'clipboard_fallback_stub.dart'
+    if (dart.library.io) 'clipboard_fallback_io.dart';
 import 'onenote.dart';
 
 enum _OneNoteXpsFallback { manual, skipAll }
@@ -521,6 +525,48 @@ class ImportService(
     );
   }
 
+  Future<List<NamedClipboardContent>> _readHtmlClipboardImages(
+    Uint8List htmlBytes,
+  ) async {
+    final html = utf8.decode(htmlBytes, allowMalformed: true);
+    final doc = html_parser.parse(html);
+    final contents = <NamedClipboardContent>[];
+    for (final img in doc.querySelectorAll('img[src]')) {
+      final src = img.attributes['src']?.trim();
+      if (src == null || src.isEmpty) continue;
+      if (src.startsWith('data:')) {
+        try {
+          final uriData = UriData.parse(src);
+          if (uriData.mimeType.startsWith('image/')) {
+            contents.add((
+              name: null,
+              content: (type: uriData.mimeType, data: uriData.contentAsBytes()),
+            ));
+          }
+        } catch (_) {}
+      } else if (src.startsWith('http://') || src.startsWith('https://')) {
+        try {
+          final uri = Uri.parse(src);
+          final response = await http
+              .get(uri)
+              .timeout(const Duration(seconds: 8));
+          if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+            final contentType =
+                response.headers['content-type']?.split(';').first.trim();
+            final mime = (contentType != null && contentType.startsWith('image/'))
+                ? contentType
+                : ClipboardMimeTypes.png;
+            contents.add((
+              name: p.basename(uri.path).isEmpty ? null : p.basename(uri.path),
+              content: (type: mime, data: response.bodyBytes),
+            ));
+          }
+        } catch (_) {}
+      }
+    }
+    return contents;
+  }
+
   @useResult
   Future<ImportResult?> importClipboard(
     NoteData document, {
@@ -529,13 +575,67 @@ class ImportService(
   }) async {
     final clipboard = context.read<ClipboardManager>();
     final content = await clipboard.getContent(types: clipboardTypes);
-    if (content == null) return null;
-    return importContents(
-      [(name: null, content: content)],
-      document: document,
-      position: position,
-      advanced: advanced,
+    if (content != null) {
+      final isImage = content.type.startsWith('image/') &&
+          content.type != ClipboardMimeTypes.svg;
+      if (isImage) {
+        try {
+          await _verifyImageDecodable(content.data);
+        } catch (_) {
+          final fallback = await readWindowsClipboardFallback();
+          if (fallback.isNotEmpty) {
+            return importContents(
+              fallback,
+              document: document,
+              position: position,
+              advanced: advanced,
+            );
+          }
+        }
+      }
+      return importContents(
+        [(name: null, content: content)],
+        document: document,
+        position: position,
+        advanced: advanced,
+      );
+    }
+
+    final fallback = await readWindowsClipboardFallback();
+    if (fallback.isNotEmpty) {
+      return importContents(
+        fallback,
+        document: document,
+        position: position,
+        advanced: advanced,
+      );
+    }
+
+    final htmlContent = await clipboard.getContent(
+      types: const [ClipboardMimeTypes.html],
     );
+    if (htmlContent != null) {
+      final htmlImages = await _readHtmlClipboardImages(htmlContent.data);
+      if (htmlImages.isNotEmpty) {
+        return importContents(
+          htmlImages,
+          document: document,
+          position: position,
+          advanced: advanced,
+        );
+      }
+    }
+    return null;
+  }
+
+  Future<void> _verifyImageDecodable(Uint8List bytes) async {
+    final codec = await ui.instantiateImageCodec(bytes);
+    try {
+      final frame = await codec.getNextFrame();
+      frame.image.dispose();
+    } finally {
+      codec.dispose();
+    }
   }
 
   @useResult

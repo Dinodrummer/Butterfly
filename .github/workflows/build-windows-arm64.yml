@@ -1,0 +1,61 @@
+name: Build Windows ARM64 (patched)
+
+on:
+  push:
+    branches:
+      - patched-2.6.4
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-win-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_FLAVOR: production
+
+jobs:
+  build-windows-arm64:
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install yq
+        run: choco install yq -y
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        env:
+          CARGO_HOME: ${{ github.workspace }}/.offline-build/windows/cargo
+        with:
+          rust-src-dir: app
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version-file: app/pubspec.yaml
+          channel: "master"
+          cache: true
+          cache-key: "flutter-:os:-:channel:-:version:-:arch:-:hash:"
+          cache-path: "${{ runner.tool_cache }}/flutter/:channel:-:version:-:arch:"
+          pub-cache-path: ${{ github.workspace }}/.offline-build/windows/pub-cache
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+      - name: Get helper dependencies
+        run: dart pub get -C ../tools --enforce-lockfile
+      - name: Build and prepare offline Windows dependencies
+        run: dart ../tools/build_offline.dart prepare --platform windows --flavor ${{ env.BUILD_FLAVOR }}
+      - name: Build Windows ARM64 offline
+        run: dart ../tools/build_offline.dart build --platform windows
+      - name: Package zip
+        shell: pwsh
+        run: |
+          cp scripts/start.bat build/windows/arm64/${{ env.BUILD_FLAVOR }}/runner/Release/
+          dart ../tools/reproducible.dart "build/windows/arm64/${{ env.BUILD_FLAVOR }}/runner/Release" linwood-butterfly-windows-arm64.zip
+      - name: Upload ARM64 build zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-build
+          path: app/linwood-butterfly-windows-arm64.zip

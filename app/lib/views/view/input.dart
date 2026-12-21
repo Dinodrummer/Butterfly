@@ -474,6 +474,7 @@ class _ViewportInputCoordinator {
     _PointerInputContext input,
   ) {
     final cubit = input.cubit;
+    _settleSlide(cubit.transformCubit);
     final handler = input.getHandler();
     _gestureHandler = handler;
     final eventContext = input.getEventContext();
@@ -556,13 +557,21 @@ class _ViewportInputCoordinator {
     final panSensitivity = settings.panGestureSensitivity;
     final rotationDelta = details.rotation - _gestureRotation;
     _gestureRotation = details.rotation;
-    cubit.transformCubit.moveConstrained(
-      cubit.transformCubit.state.localToGlobalDelta(-details.focalPointDelta) *
-          panSensitivity,
-      runtime: cubit,
-      bloc: input.bloc,
-      currentArea: input.state.currentArea,
-    );
+    final viewportMaxDim = input.getEventContext().viewportSize.longestSide;
+    final rawFocalDelta = details.focalPointDelta;
+    final isFocalJump =
+        details.pointerCount >= 2 &&
+        (!rawFocalDelta.isFinite ||
+            (viewportMaxDim > 0 && rawFocalDelta.distance > viewportMaxDim * 0.4));
+    if (!isFocalJump) {
+      cubit.transformCubit.moveConstrained(
+        cubit.transformCubit.state.localToGlobalDelta(-rawFocalDelta) *
+            panSensitivity,
+        runtime: cubit,
+        bloc: input.bloc,
+        currentArea: input.state.currentArea,
+      );
+    }
     if (settings.rotateOnGesture) {
       final delta = _isTouchScaleGesture
           ? _applyTouchRotationDeadzone(
@@ -577,13 +586,16 @@ class _ViewportInputCoordinator {
       );
     }
 
-    final scaleDelta = details.scale / _gestureScale;
-    cubit.transformCubit.zoomConstrained(
-      (scaleDelta - 1) * settings.zoomGestureSensitivity + 1,
-      cursor: details.localFocalPoint,
-      runtime: cubit,
-    );
-    _gestureScale = details.scale;
+    if (details.scale > 0 && _gestureScale > 0) {
+      final scaleDelta = details.scale / _gestureScale;
+      cubit.transformCubit.zoomConstrained(
+        (scaleDelta - 1) * settings.zoomGestureSensitivity + 1,
+        cursor: details.localFocalPoint,
+        runtime: cubit,
+        currentArea: input.state.currentArea,
+      );
+      _gestureScale = details.scale;
+    }
     _delayBakeUnlessSmooth(settings, input.delayBake);
   });
 
