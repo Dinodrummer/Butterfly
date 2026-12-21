@@ -515,7 +515,7 @@ class _ViewportInputCoordinator {
     // update so unsettled initial focal/scale/rotation deltas cannot jump.
     _needsGestureRebase = _isTouchScaleGesture && details.pointerCount >= 2;
     logPinchEvent(
-      'START kind=${details.kind.name} ptr=${details.pointerCount} '
+      'START kind=${details.kind?.name} ptr=${details.pointerCount} '
       'focal=${details.localFocalPoint.dx.toStringAsFixed(1)},'
       '${details.localFocalPoint.dy.toStringAsFixed(1)} '
       'rebase=$_needsGestureRebase',
