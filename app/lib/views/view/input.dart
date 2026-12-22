@@ -26,6 +26,9 @@ class _ViewportInputCoordinator {
   Offset? _gestureFocalPoint;
   bool _needsGestureRebase = false;
   int _pinchUpdateCount = 0;
+  CameraTransform? _lastPinchAfterTransform;
+  Offset? _lastPinchFocal;
+  int _signalLogCount = 0;
   bool? _handlerHandlesScaleGesture;
   Handler? _gestureHandler;
   RulerHandler? _ruler;
@@ -61,6 +64,10 @@ class _ViewportInputCoordinator {
     _gestureHandler = null;
     _gestureFocalPoint = null;
     _needsGestureRebase = false;
+    _lastPinchAfterTransform = null;
+    _lastPinchFocal = null;
+    TransformCubit.tracePinchTransform = false;
+    TransformCubit.activePinchSource = 'other';
     _heldShortcutKeyId = null;
   }
 
@@ -94,6 +101,10 @@ class _ViewportInputCoordinator {
 
   Future<void> beginTrackpadGesture() => _withInputLock(() {
     _handlerHandlesScaleGesture = false;
+    logPinchEvent(
+      'PZ_BEGIN activeTouch=${_activePointers.values.where((k) => k == .touch).length}',
+      flush: true,
+    );
   });
 
   EventContext createEventContext(BuildContext context, Size viewportSize) {
@@ -513,14 +524,19 @@ class _ViewportInputCoordinator {
     _gesturePointerCount = details.pointerCount;
     _gestureFocalPoint = details.localFocalPoint;
     _pinchUpdateCount = 0;
+    _lastPinchAfterTransform = null;
+    _lastPinchFocal = null;
     // When starting directly with a 2+ finger touch pinch, rebase on the first
     // update so unsettled initial focal/scale/rotation deltas cannot jump.
     _needsGestureRebase = _isTouchScaleGesture && details.pointerCount >= 2;
+    TransformCubit.tracePinchTransform =
+        _isTouchScaleGesture && details.pointerCount >= 2;
     logPinchEvent(
       'START kind=${details.kind?.name} ptr=${details.pointerCount} '
       'focal=${details.localFocalPoint.dx.toStringAsFixed(1)},'
       '${details.localFocalPoint.dy.toStringAsFixed(1)} '
       'rebase=$_needsGestureRebase',
+      flush: true,
     );
   }
 
@@ -574,8 +590,13 @@ class _ViewportInputCoordinator {
         'rawDelta=${details.focalPointDelta.dx.toStringAsFixed(1)},'
         '${details.focalPointDelta.dy.toStringAsFixed(1)} '
         'scale=${details.scale.toStringAsFixed(3)}',
+        flush: true,
       );
       _rebaseScaleGesture(details);
+      TransformCubit.tracePinchTransform =
+          _isTouchScaleGesture && details.pointerCount >= 2;
+      _lastPinchAfterTransform = cubit.transformCubit.state;
+      _lastPinchFocal = details.localFocalPoint;
       return;
     }
 
@@ -594,14 +615,54 @@ class _ViewportInputCoordinator {
         !computedDelta.isFinite ||
         (isTouchPinch && rawDistance > maxTouchDelta);
     final before = cubit.transformCubit.state;
+    if (isTouchPinch) {
+      final prevAfter = _lastPinchAfterTransform;
+      if (prevAfter != null &&
+          (prevAfter.position != before.position ||
+              prevAfter.size != before.size ||
+              prevAfter.rotation != before.rotation)) {
+        logPinchEvent(
+          'EXT_CHANGE #${_pinchUpdateCount + 1} '
+          'expected=${prevAfter.position.dx.toStringAsFixed(1)},${prevAfter.position.dy.toStringAsFixed(1)} '
+          'sz=${prevAfter.size.toStringAsFixed(3)} '
+          'actual=${before.position.dx.toStringAsFixed(1)},${before.position.dy.toStringAsFixed(1)} '
+          'sz=${before.size.toStringAsFixed(3)}',
+          flush: true,
+        );
+      }
+      if (prevAfter != null &&
+          _lastPinchFocal != null &&
+          before.rotation == 0 &&
+          prevAfter.rotation == 0) {
+        final prevDoc = prevAfter.localToGlobal(_lastPinchFocal!);
+        final curDoc = before.localToGlobal(details.localFocalPoint);
+        final errY = (curDoc.dy - prevDoc.dy) * before.size;
+        final errX = (curDoc.dx - prevDoc.dx) * before.size;
+        if (errY.abs() > 16 || errX.abs() > 16) {
+          logPinchEvent(
+            'DOC_ERR #${_pinchUpdateCount + 1} '
+            'errPx=${errX.toStringAsFixed(1)},${errY.toStringAsFixed(1)} '
+            'prevF=${_lastPinchFocal!.dx.toStringAsFixed(1)},${_lastPinchFocal!.dy.toStringAsFixed(1)} '
+            'curF=${details.localFocalPoint.dx.toStringAsFixed(1)},${details.localFocalPoint.dy.toStringAsFixed(1)} '
+            'd=${computedDelta.dx.toStringAsFixed(1)},${computedDelta.dy.toStringAsFixed(1)}',
+            flush: true,
+          );
+        }
+      }
+    }
     if (!isFocalJump) {
-      cubit.transformCubit.moveConstrained(
-        cubit.transformCubit.state.localToGlobalDelta(-computedDelta) *
-            panSensitivity,
-        runtime: cubit,
-        bloc: input.bloc,
-        currentArea: input.state.currentArea,
-      );
+      TransformCubit.activePinchSource = 'scale_move';
+      try {
+        cubit.transformCubit.moveConstrained(
+          cubit.transformCubit.state.localToGlobalDelta(-computedDelta) *
+              panSensitivity,
+          runtime: cubit,
+          bloc: input.bloc,
+          currentArea: input.state.currentArea,
+        );
+      } finally {
+        TransformCubit.activePinchSource = 'other';
+      }
     }
     if (settings.rotateOnGesture) {
       final delta = _isTouchScaleGesture
@@ -610,11 +671,16 @@ class _ViewportInputCoordinator {
               settings.touchRotationDeadzone,
             )
           : rotationDelta;
-      cubit.transformCubit.rotateConstrained(
-        delta * settings.rotationGestureSensitivity,
-        cursor: details.localFocalPoint,
-        runtime: cubit,
-      );
+      TransformCubit.activePinchSource = 'scale_rot';
+      try {
+        cubit.transformCubit.rotateConstrained(
+          delta * settings.rotationGestureSensitivity,
+          cursor: details.localFocalPoint,
+          runtime: cubit,
+        );
+      } finally {
+        TransformCubit.activePinchSource = 'other';
+      }
     }
 
     if (details.scale > 0 && _gestureScale > 0) {
@@ -622,21 +688,29 @@ class _ViewportInputCoordinator {
       if (isTouchPinch) {
         scaleDelta = scaleDelta.clamp(0.75, 1.33);
       }
-      cubit.transformCubit.zoomConstrained(
-        (scaleDelta - 1) * settings.zoomGestureSensitivity + 1,
-        cursor: details.localFocalPoint,
-        runtime: cubit,
-        currentArea: input.state.currentArea,
-      );
+      TransformCubit.activePinchSource = 'scale_zoom';
+      try {
+        cubit.transformCubit.zoomConstrained(
+          (scaleDelta - 1) * settings.zoomGestureSensitivity + 1,
+          cursor: details.localFocalPoint,
+          runtime: cubit,
+          currentArea: input.state.currentArea,
+        );
+      } finally {
+        TransformCubit.activePinchSource = 'other';
+      }
       _gestureScale = details.scale;
     }
     final after = cubit.transformCubit.state;
     if (isTouchPinch) {
+      _lastPinchAfterTransform = after;
+      _lastPinchFocal = details.localFocalPoint;
       final screenShiftY = (after.position.dy - before.position.dy).abs() * after.size;
       final screenShiftX = (after.position.dx - before.position.dx).abs() * after.size;
       final scaleRatio = before.size > 0 ? after.size / before.size : 1.0;
       _pinchUpdateCount++;
       if (_pinchUpdateCount <= 8 ||
+          isFocalJump ||
           screenShiftY > 12 ||
           screenShiftX > 12 ||
           (scaleRatio - 1).abs() > 0.08) {
@@ -674,6 +748,16 @@ class _ViewportInputCoordinator {
     final isNavigation = !_isHandlerGesture;
     if (isNavigation && details.pointerCount > 0) return;
 
+    if (TransformCubit.tracePinchTransform) {
+      logPinchEvent(
+        'END updates=$_pinchUpdateCount ptr=${details.pointerCount}',
+        flush: true,
+      );
+      TransformCubit.tracePinchTransform = false;
+      _lastPinchAfterTransform = null;
+      _lastPinchFocal = null;
+    }
+
     (_gestureHandler ?? input.getHandler()).onScaleEnd(
       details,
       input.getEventContext(),
@@ -702,6 +786,26 @@ class _ViewportInputCoordinator {
     PointerSignalEvent event,
     _PointerInputContext input,
   ) {
+    final activeTouchCount = _activePointers.values
+        .where((kind) => kind == .touch)
+        .length;
+    if (event is PointerScrollEvent && _signalLogCount++ < 150) {
+      logPinchEvent(
+        'SIG kind=${event.kind.name} delta=${event.scrollDelta.dx.toStringAsFixed(1)},'
+        '${event.scrollDelta.dy.toStringAsFixed(1)} sz=${event.size.toStringAsFixed(2)} '
+        'touch=$activeTouchCount pinch=${TransformCubit.tracePinchTransform} '
+        'pos=${event.localPosition.dx.toStringAsFixed(1)},${event.localPosition.dy.toStringAsFixed(1)}',
+        flush: true,
+      );
+    }
+    if (activeTouchCount >= 2 && event is PointerScrollEvent) {
+      logPinchEvent(
+        'BLOCKED_SIG kind=${event.kind.name} delta=${event.scrollDelta.dx.toStringAsFixed(1)},'
+        '${event.scrollDelta.dy.toStringAsFixed(1)}',
+        flush: true,
+      );
+      return;
+    }
     if (input.state is! DocumentLoadSuccess || event is! PointerScrollEvent) {
       return;
     }
@@ -712,32 +816,37 @@ class _ViewportInputCoordinator {
     final scrollDelta = event.scrollDelta * sensitivity;
     final keyboard = HardwareKeyboard.instance;
 
-    if (!keyboard.isShiftPressed && keyboard.isControlPressed) {
-      cubit.transformCubit.zoomConstrained(
-        -(event.scrollDelta.dx + event.scrollDelta.dy / 2) *
-                settings.zoomGestureSensitivity /
-                100 +
-            1,
-        cursor: event.localPosition,
-        runtime: cubit,
-        currentArea: input.state.currentArea,
-      );
-    } else {
-      final panDelta = keyboard.isShiftPressed
-          ? Offset(scrollDelta.dy, scrollDelta.dx)
-          : scrollDelta;
-      cubit.transformCubit.moveConstrained(
-        cubit.transformCubit.state.localToGlobalDelta(panDelta),
-        runtime: cubit,
-        bloc: input.bloc,
-        currentArea: input.state.currentArea,
-      );
-      cubit.transformCubit.zoomConstrained(
-        event.size * settings.zoomGestureSensitivity / -100 + 1,
-        cursor: event.localPosition,
-        runtime: cubit,
-        currentArea: input.state.currentArea,
-      );
+    TransformCubit.activePinchSource = 'signal';
+    try {
+      if (!keyboard.isShiftPressed && keyboard.isControlPressed) {
+        cubit.transformCubit.zoomConstrained(
+          -(event.scrollDelta.dx + event.scrollDelta.dy / 2) *
+                  settings.zoomGestureSensitivity /
+                  100 +
+              1,
+          cursor: event.localPosition,
+          runtime: cubit,
+          currentArea: input.state.currentArea,
+        );
+      } else {
+        final panDelta = keyboard.isShiftPressed
+            ? Offset(scrollDelta.dy, scrollDelta.dx)
+            : scrollDelta;
+        cubit.transformCubit.moveConstrained(
+          cubit.transformCubit.state.localToGlobalDelta(panDelta),
+          runtime: cubit,
+          bloc: input.bloc,
+          currentArea: input.state.currentArea,
+        );
+        cubit.transformCubit.zoomConstrained(
+          event.size * settings.zoomGestureSensitivity / -100 + 1,
+          cursor: event.localPosition,
+          runtime: cubit,
+          currentArea: input.state.currentArea,
+        );
+      }
+    } finally {
+      TransformCubit.activePinchSource = 'other';
     }
     _delayBakeUnlessSmooth(settings, input.delayBake);
   }

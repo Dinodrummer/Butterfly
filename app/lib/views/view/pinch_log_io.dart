@@ -3,8 +3,8 @@ import 'dart:io';
 int _logLines = 0;
 File? _logFile;
 
-void logPinchEvent(String line) {
-  if (!Platform.isWindows || _logLines >= 400) return;
+void logPinchEvent(String line, {bool flush = false}) {
+  if (!Platform.isWindows || _logLines >= 1200) return;
   try {
     final file = _logFile ??= File(
       '${Directory.systemTemp.path}${Platform.pathSeparator}butterfly_pinch.log',
@@ -16,7 +16,7 @@ void logPinchEvent(String line) {
     file.writeAsStringSync(
       '${DateTime.now().toIso8601String()} $line\n',
       mode: FileMode.append,
-      flush: false,
+      flush: flush,
     );
   } catch (_) {}
 }

@@ -6,6 +6,8 @@ import 'package:butterfly/cubits/settings.dart';
 import 'package:butterfly/helpers/point.dart';
 import 'package:butterfly/helpers/rect.dart';
 import 'package:butterfly/views/navigator/constants.dart';
+import 'package:butterfly/views/view/pinch_log_stub.dart'
+    if (dart.library.io) 'package:butterfly/views/view/pinch_log_io.dart';
 import 'package:butterfly_api/butterfly_api.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart' show precisionErrorTolerance;
@@ -181,6 +183,38 @@ class const CameraTransform([
 class TransformCubit(double pixelRatio, [Offset? position])
     extends Cubit<CameraTransform> {
   this : super(CameraTransform(pixelRatio, position ?? .zero));
+
+  static bool tracePinchTransform = false;
+  static String activePinchSource = 'other';
+  static int _traceMutCount = 0;
+
+  @override
+  void onChange(Change<CameraTransform> change) {
+    super.onChange(change);
+    if (!tracePinchTransform) return;
+    final prev = change.currentState;
+    final next = change.nextState;
+    final dyPx = (next.position.dy - prev.position.dy) * next.size;
+    final dxPx = (next.position.dx - prev.position.dx) * next.size;
+    final src = activePinchSource;
+    final isExternal = src == 'other' || src == 'signal';
+    if (isExternal || dyPx.abs() > 16 || dxPx.abs() > 16) {
+      if (_traceMutCount++ < 150) {
+        final stack = isExternal
+            ? ' st=${StackTrace.current.toString().split('\n').where((l) => l.contains('package:butterfly')).take(4).map((l) => l.trim()).join(' | ')}'
+            : '';
+        logPinchEvent(
+          'MUT src=$src '
+          'pos=${prev.position.dx.toStringAsFixed(1)},${prev.position.dy.toStringAsFixed(1)}'
+          '->${next.position.dx.toStringAsFixed(1)},${next.position.dy.toStringAsFixed(1)} '
+          'dpx=${dxPx.toStringAsFixed(1)},${dyPx.toStringAsFixed(1)} '
+          'sz=${prev.size.toStringAsFixed(3)}->${next.size.toStringAsFixed(3)} '
+          'rot=${prev.rotation.toStringAsFixed(3)}->${next.rotation.toStringAsFixed(3)}$stack',
+          flush: isExternal || dyPx.abs() > 24,
+        );
+      }
+    }
+  }
 
   double toCameraScale(double percent, double reference) {
     if (percent <= kMinZoom / reference * 100) return kMinZoom;

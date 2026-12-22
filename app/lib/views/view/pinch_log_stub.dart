@@ -1,1 +1,1 @@
-void logPinchEvent(String line) {}
+void logPinchEvent(String line, {bool flush = false}) {}
