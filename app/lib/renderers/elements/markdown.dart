@@ -10,7 +10,78 @@ const kParagraphTags = {
   'h6',
   'blockquote',
   'br',
-  'lio',
+  'li',
+};
+
+class _UnderlineInlineSyntax extends md.InlineSyntax {
+  _UnderlineInlineSyntax() : super(r'<u>([\s\S]*?)</u>');
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    final content = match[1] ?? '';
+    if (content.isEmpty) return false;
+    parser.addNode(md.Element('u', parser.document.parseInline(content)));
+    return true;
+  }
+}
+
+text.DefinedSpanProperty _mergeDefinedSpan(
+  text.DefinedSpanProperty? base,
+  text.DefinedSpanProperty? overlay,
+) {
+  if (base == null) return overlay ?? const text.DefinedSpanProperty();
+  if (overlay == null) return base;
+  return base.copyWith(
+    size: overlay.size ?? base.size,
+    fontFamily: overlay.fontFamily ?? base.fontFamily,
+    fontFamilyFallback: overlay.fontFamilyFallback ?? base.fontFamilyFallback,
+    color: overlay.color ?? base.color,
+    fontWeight: overlay.fontWeight ?? base.fontWeight,
+    lineThrough: overlay.lineThrough ?? base.lineThrough,
+    underline: overlay.underline ?? base.underline,
+    overline: overlay.overline ?? base.overline,
+    italic: overlay.italic ?? base.italic,
+    letterSpacing: overlay.letterSpacing ?? base.letterSpacing,
+    decorationColor: overlay.decorationColor ?? base.decorationColor,
+    decorationStyle: overlay.decorationStyle ?? base.decorationStyle,
+    decorationThickness:
+        overlay.decorationThickness ?? base.decorationThickness,
+    backgroundColor: overlay.backgroundColor ?? base.backgroundColor,
+  );
+}
+
+text.DefinedSpanProperty? _fallbackMarkdownSpan(String tag) => switch (tag) {
+  'strong' => const text.DefinedSpanProperty(fontWeight: text.kFontWeightBold),
+  'em' => const text.DefinedSpanProperty(italic: true),
+  'del' => const text.DefinedSpanProperty(lineThrough: true),
+  'u' => const text.DefinedSpanProperty(underline: true),
+  'h1' => const text.DefinedSpanProperty(
+    size: 28,
+    fontWeight: text.kFontWeightBold,
+  ),
+  'h2' => const text.DefinedSpanProperty(
+    size: 24,
+    fontWeight: text.kFontWeightBold,
+  ),
+  'h3' => const text.DefinedSpanProperty(
+    size: 20,
+    fontWeight: text.kFontWeightBold,
+  ),
+  'h4' => const text.DefinedSpanProperty(
+    size: 18,
+    fontWeight: text.kFontWeightBold,
+  ),
+  'h5' => const text.DefinedSpanProperty(
+    size: 16,
+    fontWeight: text.kFontWeightBold,
+  ),
+  'h6' => const text.DefinedSpanProperty(
+    size: 14,
+    fontWeight: text.kFontWeightBold,
+  ),
+  'blockquote' => const text.DefinedSpanProperty(italic: true),
+  'code' => const text.DefinedSpanProperty(fontFamily: 'monospace'),
+  _ => null,
 };
 
 @immutable
@@ -90,7 +161,11 @@ class MarkdownRenderer extends GenericTextRenderer<MarkdownElement> {
 
   List<md.Node> _parse() => md.Document(
     extensionSet: md.ExtensionSet.gitHubWeb,
-    inlineSyntaxes: [md.LineBreakSyntax(), MathInlineSyntax()],
+    inlineSyntaxes: [
+      md.LineBreakSyntax(),
+      MathInlineSyntax(),
+      _UnderlineInlineSyntax(),
+    ],
     withDefaultBlockSyntaxes: true,
     withDefaultInlineSyntaxes: true,
     encodeHtml: true,
@@ -101,6 +176,7 @@ class MarkdownRenderer extends GenericTextRenderer<MarkdownElement> {
     text.TextStyleSheet? styleSheet, [
     bool paragraph = false,
     text.SpanProperty? span,
+    int listDepth = 0,
   ]) {
     if (node is! md.Element) {
       return [
@@ -111,10 +187,64 @@ class MarkdownRenderer extends GenericTextRenderer<MarkdownElement> {
       ];
     }
     final tag = node.tag;
+    if (tag == 'ul' || tag == 'ol') {
+      final result = <text.InlineSpan>[];
+      final items = (node.children ?? const <md.Node>[])
+          .whereType<md.Element>()
+          .where((e) => e.tag == 'li')
+          .toList(growable: false);
+      var nextNumber = tag == 'ol'
+          ? (int.tryParse(node.attributes['start'] ?? '') ?? 1)
+          : 0;
+      for (final item in items) {
+        final indent = '  ' * listDepth;
+        final marker = tag == 'ol' ? '$indent${nextNumber++}. ' : '$indent• ';
+        result.add(
+          text.InlineSpan.text(
+            text: marker,
+            property: span ?? const text.SpanProperty.undefined(),
+          ),
+        );
+        final itemChildren = item.children ?? const <md.Node>[];
+        final nestedLists = <md.Element>[];
+        for (final child in itemChildren) {
+          if (child is md.Element && (child.tag == 'ul' || child.tag == 'ol')) {
+            nestedLists.add(child);
+          } else if (child is md.Element && child.tag == 'p') {
+            for (final pChild in child.children ?? const <md.Node>[]) {
+              result.addAll(
+                _convertToSpan(pChild, styleSheet, false, span, listDepth + 1),
+              );
+            }
+          } else {
+            result.addAll(
+              _convertToSpan(child, styleSheet, false, span, listDepth + 1),
+            );
+          }
+        }
+        result.add(const text.InlineSpan.text(text: '\n'));
+        for (final nested in nestedLists) {
+          result.addAll(
+            _convertToSpan(nested, styleSheet, false, span, listDepth + 1),
+          );
+        }
+      }
+      return result;
+    }
     paragraph = paragraph || kParagraphTags.contains(tag);
-    final style =
+    final rawStyle =
         styleSheet?.getSpanProperty(tag) ??
         styleSheet?.getParagraphProperty(tag)?.span;
+    final resolvedOverlay =
+        styleSheet.resolveSpanProperty(rawStyle) ?? _fallbackMarkdownSpan(tag);
+    final resolvedBase = span == null
+        ? null
+        : styleSheet.resolveSpanProperty(span);
+    final text.SpanProperty? style = resolvedOverlay == null
+        ? span
+        : (resolvedBase == null
+              ? resolvedOverlay
+              : _mergeDefinedSpan(resolvedBase, resolvedOverlay));
     List<text.InlineSpan> children = switch (tag) {
       'math' => [
         text.MathTextSpan(
@@ -124,7 +254,9 @@ class MarkdownRenderer extends GenericTextRenderer<MarkdownElement> {
       ],
       _ =>
         (node.children
-                ?.expand((e) => _convertToSpan(e, styleSheet, false, style))
+                ?.expand(
+                  (e) => _convertToSpan(e, styleSheet, false, style, listDepth),
+                )
                 .toList() ??
             []),
     };

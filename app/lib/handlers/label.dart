@@ -758,7 +758,69 @@ class LabelHandler extends Handler<LabelTool>
     final context = _context;
     final bloc = _bloc;
     if (context?.element == null || bloc == null) return;
-    final updated = switch (context!) {
+    final currentText = context!.text ?? '';
+    var autoListEdited = false;
+    // Auto-continue or exit bullet/numbered lists when pressing Enter.
+    if (replacement == '\n' && start == end && start <= currentText.length) {
+      final lineStart = start == 0
+          ? 0
+          : (currentText.lastIndexOf('\n', start - 1) + 1);
+      final lineBeforeCursor = currentText.substring(lineStart, start);
+      final bulletMatch = RegExp(r'^([ \t]*)([•\-*][ \t]+)(.*)$')
+          .firstMatch(lineBeforeCursor);
+      final numberMatch = RegExp(r'^([ \t]*)(\d+)\.([ \t]+)(.*)$')
+          .firstMatch(lineBeforeCursor);
+      if (bulletMatch != null) {
+        autoListEdited = true;
+        final indent = bulletMatch.group(1)!;
+        final marker = bulletMatch.group(2)!;
+        final body = bulletMatch.group(3)!;
+        final lineEnd = currentText.indexOf('\n', start);
+        final restOfLine = currentText.substring(
+          start,
+          lineEnd == -1 ? currentText.length : lineEnd,
+        );
+        if (body.trim().isEmpty && restOfLine.trim().isEmpty) {
+          start = lineStart;
+          end = lineStart + indent.length + marker.length;
+          replacement = '';
+          selection = TextSelection.collapsed(offset: start);
+        } else {
+          replacement = '\n$indent$marker';
+          selection = TextSelection.collapsed(
+            offset: start + replacement.length,
+          );
+        }
+      } else if (numberMatch != null) {
+        autoListEdited = true;
+        final indent = numberMatch.group(1)!;
+        final number = int.tryParse(numberMatch.group(2)!) ?? 1;
+        final spacing = numberMatch.group(3)!;
+        final body = numberMatch.group(4)!;
+        final lineEnd = currentText.indexOf('\n', start);
+        final restOfLine = currentText.substring(
+          start,
+          lineEnd == -1 ? currentText.length : lineEnd,
+        );
+        if (body.trim().isEmpty && restOfLine.trim().isEmpty) {
+          start = lineStart;
+          end =
+              lineStart +
+              indent.length +
+              numberMatch.group(2)!.length +
+              1 +
+              spacing.length;
+          replacement = '';
+          selection = TextSelection.collapsed(offset: start);
+        } else {
+          replacement = '\n$indent${number + 1}.$spacing';
+          selection = TextSelection.collapsed(
+            offset: start + replacement.length,
+          );
+        }
+      }
+    }
+    final updated = switch (context) {
       TextContext e => e.copyWith(
         element: e.element!.copyWith.area(
           paragraph: _replaceRichText(e, start, end, replacement),
@@ -777,6 +839,9 @@ class LabelHandler extends Handler<LabelTool>
     _publishEdit(bloc);
     bloc.refreshForegrounds();
     _refreshToolbar(bloc);
+    if (autoListEdited) {
+      _updateEditingState();
+    }
   }
 
   text.TextParagraph _replaceRichText(

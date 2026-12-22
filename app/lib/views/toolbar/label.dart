@@ -37,6 +37,9 @@ class LabelToolbarView extends StatefulWidget implements PreferredSizeWidget {
 }
 
 class _LabelToolbarViewState extends State<LabelToolbarView> {
+  static final _bulletLineRe = RegExp(r'^([ \t]*)([•\-*][ \t]+)');
+  static final _numberLineRe = RegExp(r'^([ \t]*)(\d+\.[ \t]+)');
+
   final ScrollController _scrollController = .new();
 
   final TextEditingController _sizeController = .new(),
@@ -44,6 +47,249 @@ class _LabelToolbarViewState extends State<LabelToolbarView> {
   String? _lastScaleText, _lastSizeText;
 
   final GlobalKey _paragraphKey = .new(), _spanKey = GlobalKey();
+
+  static int _lineStart(String s, int offset) {
+    final clamped = offset.clamp(0, s.length);
+    if (clamped == 0) return 0;
+    final prev = s.lastIndexOf('\n', clamped - 1);
+    return prev == -1 ? 0 : prev + 1;
+  }
+
+  static List<int> _selectedLineStarts(String s, TextSelection selection) {
+    final start = _lineStart(s, selection.start);
+    final rawEnd = selection.end.clamp(0, s.length);
+    final end = rawEnd > start && rawEnd <= s.length && s[rawEnd - 1] == '\n'
+        ? rawEnd - 1
+        : rawEnd;
+    final starts = <int>[start];
+    var cursor = s.indexOf('\n', start);
+    while (cursor != -1 && cursor < end) {
+      starts.add(cursor + 1);
+      cursor = s.indexOf('\n', cursor + 1);
+    }
+    return starts;
+  }
+
+  static String _lineFrom(String s, int start) {
+    final nl = s.indexOf('\n', start);
+    return s.substring(start, nl == -1 ? s.length : nl);
+  }
+
+  static bool _isSelectionWrapped(
+    String s,
+    TextSelection selection,
+    String open,
+    String close,
+  ) {
+    final start = selection.start.clamp(0, s.length);
+    final end = selection.end.clamp(0, s.length);
+    final inner = s.substring(start, end);
+    if (inner.length >= open.length + close.length &&
+        inner.startsWith(open) &&
+        inner.endsWith(close)) {
+      return true;
+    }
+    return start >= open.length &&
+        end + close.length <= s.length &&
+        s.substring(start - open.length, start) == open &&
+        s.substring(end, end + close.length) == close;
+  }
+
+  void _toggleMarkdownWrap(MarkdownContext value, String open, String close) {
+    final s = value.text;
+    final element = value.element;
+    if (s == null || element == null) return;
+    final selection = value.selection;
+    final start = selection.start.clamp(0, s.length);
+    final end = selection.end.clamp(0, s.length);
+    final inner = s.substring(start, end);
+
+    String newText;
+    TextSelection newSelection;
+    if (inner.length >= open.length + close.length &&
+        inner.startsWith(open) &&
+        inner.endsWith(close)) {
+      final unwrapped = inner.substring(
+        open.length,
+        inner.length - close.length,
+      );
+      newText = s.replaceRange(start, end, unwrapped);
+      newSelection = TextSelection(
+        baseOffset: start,
+        extentOffset: start + unwrapped.length,
+      );
+    } else if (start >= open.length &&
+        end + close.length <= s.length &&
+        s.substring(start - open.length, start) == open &&
+        s.substring(end, end + close.length) == close) {
+      newText =
+          s.substring(0, start - open.length) +
+          inner +
+          s.substring(end + close.length);
+      newSelection = TextSelection(
+        baseOffset: start - open.length,
+        extentOffset: end - open.length,
+      );
+    } else {
+      newText =
+          s.substring(0, start) + open + inner + close + s.substring(end);
+      newSelection = selection.isCollapsed
+          ? TextSelection.collapsed(offset: start + open.length)
+          : TextSelection(
+              baseOffset: start,
+              extentOffset: end + open.length + close.length,
+              affinity: selection.affinity,
+              isDirectional: selection.isDirectional,
+            );
+    }
+    widget.onChanged(
+      value.copyWith(
+        element: element.copyWith(text: newText),
+        selection: newSelection,
+      ),
+    );
+  }
+
+  void _toggleMarkdownList(MarkdownContext value, {required bool numbered}) {
+    final s = value.text;
+    final element = value.element;
+    if (s == null || element == null) return;
+    final starts = _selectedLineStarts(s, value.selection);
+    final targetRe = numbered ? _numberLineRe : _bulletLineRe;
+    final otherRe = numbered ? _bulletLineRe : _numberLineRe;
+    final allEnabled = starts.every((ls) => targetRe.hasMatch(_lineFrom(s, ls)));
+
+    var newText = s;
+    var newStart = value.selection.start.clamp(0, s.length);
+    var newEnd = value.selection.end.clamp(0, s.length);
+    for (var i = starts.length - 1; i >= 0; i--) {
+      final ls = starts[i];
+      final line = _lineFrom(newText, ls);
+      final existing = targetRe.firstMatch(line);
+      final other = otherRe.firstMatch(line);
+      if (allEnabled && existing != null) {
+        final removeLen = existing.group(2)!.length;
+        final removeAt = ls + existing.group(1)!.length;
+        newText = newText.replaceRange(removeAt, removeAt + removeLen, '');
+        if (removeAt < newStart) {
+          newStart = max(removeAt, newStart - removeLen);
+        }
+        if (removeAt < newEnd) {
+          newEnd = max(removeAt, newEnd - removeLen);
+        }
+      } else if (!allEnabled) {
+        final prefix = numbered ? '${i + 1}. ' : '- ';
+        if (existing != null) {
+          final oldLen = existing.group(2)!.length;
+          final at = ls + existing.group(1)!.length;
+          newText = newText.replaceRange(at, at + oldLen, prefix);
+          final delta = prefix.length - oldLen;
+          if (at < newStart) newStart = max(at, newStart + delta);
+          if (at < newEnd) newEnd = max(at, newEnd + delta);
+        } else if (other != null) {
+          final oldLen = other.group(2)!.length;
+          final at = ls + other.group(1)!.length;
+          newText = newText.replaceRange(at, at + oldLen, prefix);
+          final delta = prefix.length - oldLen;
+          if (at < newStart) newStart = max(at, newStart + delta);
+          if (at < newEnd) newEnd = max(at, newEnd + delta);
+        } else {
+          newText = newText.replaceRange(ls, ls, prefix);
+          if (ls <= newStart) newStart += prefix.length;
+          if (ls <= newEnd) newEnd += prefix.length;
+        }
+      }
+    }
+    widget.onChanged(
+      value.copyWith(
+        element: element.copyWith(text: newText),
+        selection: TextSelection(
+          baseOffset: newStart.clamp(0, newText.length),
+          extentOffset: newEnd.clamp(0, newText.length),
+        ),
+      ),
+    );
+  }
+
+  void _toggleTextList(TextContext value, {required bool numbered}) {
+    final s = value.text;
+    final element = value.element;
+    if (s == null || element == null) return;
+    final starts = _selectedLineStarts(s, value.selection);
+    final targetRe = numbered ? _numberLineRe : _bulletLineRe;
+    final otherRe = numbered ? _bulletLineRe : _numberLineRe;
+    final allEnabled = starts.every((ls) => targetRe.hasMatch(_lineFrom(s, ls)));
+
+    var paragraph = element.area.paragraph;
+    var currentText = s;
+    var newStart = value.selection.start.clamp(0, s.length);
+    var newEnd = value.selection.end.clamp(0, s.length);
+
+    for (var i = starts.length - 1; i >= 0; i--) {
+      final ls = starts[i];
+      final line = _lineFrom(currentText, ls);
+      final existing = targetRe.firstMatch(line);
+      final other = otherRe.firstMatch(line);
+      if (allEnabled && existing != null) {
+        final removeLen = existing.group(2)!.length;
+        final removeAt = ls + existing.group(1)!.length;
+        paragraph = paragraph.remove(removeAt, removeLen);
+        currentText = currentText.replaceRange(
+          removeAt,
+          removeAt + removeLen,
+          '',
+        );
+        if (removeAt < newStart) {
+          newStart = max(removeAt, newStart - removeLen);
+        }
+        if (removeAt < newEnd) {
+          newEnd = max(removeAt, newEnd - removeLen);
+        }
+      } else if (!allEnabled) {
+        final prefix = numbered ? '${i + 1}. ' : '• ';
+        if (existing != null || other != null) {
+          final m = existing ?? other!;
+          final oldLen = m.group(2)!.length;
+          final at = ls + m.group(1)!.length;
+          final spanAt =
+              paragraph.getSpan(at) ??
+              (at > 0 ? paragraph.getSpan(at - 1) : null);
+          paragraph = paragraph.replace(
+            spanAt?.copyWith(text: prefix) ??
+                text.InlineSpan.text(text: prefix),
+            at,
+            oldLen,
+          );
+          currentText = currentText.replaceRange(at, at + oldLen, prefix);
+          final delta = prefix.length - oldLen;
+          if (at < newStart) newStart = max(at, newStart + delta);
+          if (at < newEnd) newEnd = max(at, newEnd + delta);
+        } else {
+          final spanAt =
+              paragraph.getSpan(ls) ??
+              (ls > 0 ? paragraph.getSpan(ls - 1) : null);
+          paragraph = paragraph.replace(
+            spanAt?.copyWith(text: prefix) ??
+                text.InlineSpan.text(text: prefix),
+            ls,
+            0,
+          );
+          currentText = currentText.replaceRange(ls, ls, prefix);
+          if (ls <= newStart) newStart += prefix.length;
+          if (ls <= newEnd) newEnd += prefix.length;
+        }
+      }
+    }
+    widget.onChanged(
+      value.copyWith(
+        element: element.copyWith.area(paragraph: paragraph),
+        selection: TextSelection(
+          baseOffset: newStart.clamp(0, currentText.length),
+          extentOffset: newEnd.clamp(0, currentText.length),
+        ),
+      ),
+    );
+  }
 
   @override
   void dispose() {
@@ -73,18 +319,26 @@ class _LabelToolbarViewState extends State<LabelToolbarView> {
       (PhosphorIconsLight.quotes, AppLocalizations.of(context).quote, '>'),
       (PhosphorIconsLight.codeBlock, AppLocalizations.of(context).code, '```'),
     ];
-    final markdownSpanTools = <(PhosphorIconData, String, String)>[
-      (PhosphorIconsLight.textB, AppLocalizations.of(context).bold, '**'),
-      (PhosphorIconsLight.textItalic, AppLocalizations.of(context).italic, '*'),
+    final markdownSpanTools = <(PhosphorIconData, String, String, String)>[
+      (PhosphorIconsLight.textB, AppLocalizations.of(context).bold, '**', '**'),
+      (
+        PhosphorIconsLight.textItalic,
+        AppLocalizations.of(context).italic,
+        '*',
+        '*',
+      ),
+      (PhosphorIconsLight.textUnderline, 'Underline', '<u>', '</u>'),
       (
         PhosphorIconsLight.textStrikethrough,
         AppLocalizations.of(context).strikethrough,
         '~~',
+        '~~',
       ),
-      (PhosphorIconsLight.code, AppLocalizations.of(context).code, '`'),
+      (PhosphorIconsLight.code, AppLocalizations.of(context).code, '`', '`'),
       (
         PhosphorIconsLight.mathOperations,
         AppLocalizations.of(context).math,
+        '\$',
         '\$',
       ),
     ];
@@ -149,11 +403,22 @@ class _LabelToolbarViewState extends State<LabelToolbarView> {
       ...styleSheet?.paragraphProperties.keys ?? <String>[],
       '',
     ];
-    final lineIndex = value.previousLineIndex(
-      value.selection.baseOffset.clamp(0, value.text?.length ?? 0),
-    );
-    final linePrefix =
-        value.text?.substring(min(lineIndex + 1, value.text!.length)) ?? '';
+    final currentText = value.text ?? '';
+    final activeLineStart = _lineStart(currentText, value.selection.baseOffset);
+    final linePrefix = _lineFrom(currentText, activeLineStart);
+    final selectedStarts = currentText.isEmpty
+        ? const <int>[]
+        : _selectedLineStarts(currentText, value.selection);
+    final isBulleted =
+        selectedStarts.isNotEmpty &&
+        selectedStarts.every(
+          (ls) => _bulletLineRe.hasMatch(_lineFrom(currentText, ls)),
+        );
+    final isNumbered =
+        selectedStarts.isNotEmpty &&
+        selectedStarts.every(
+          (ls) => _numberLineRe.hasMatch(_lineFrom(currentText, ls)),
+        );
     final mode = value.tool.mode;
     if (!paragraphSelections.contains(paragraphSelection)) {
       paragraphSelection = '';
@@ -275,6 +540,402 @@ class _LabelToolbarViewState extends State<LabelToolbarView> {
               crossAxisAlignment: .center,
               textDirection: .ltr,
               children: [
+                // Primary formatting controls first for immediate discoverability.
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8.0),
+                  child: switch (value) {
+                    TextContext value => Row(
+                      children: [
+                        Directionality(
+                          textDirection: .ltr,
+                          child: ToggleButtons(
+                            isSelected: [
+                              property!.getFontWeight(paragraph) !=
+                                  text.kFontWeightNormal,
+                              property.getItalic(paragraph),
+                              property.getUnderline(paragraph),
+                              property.getLineThrough(paragraph),
+                            ],
+                            children: [
+                              Tooltip(
+                                message: AppLocalizations.of(context).bold,
+                                child: GestureDetector(
+                                  child: const PhosphorIcon(
+                                    PhosphorIconsLight.textB,
+                                    textDirection: .ltr,
+                                  ),
+                                  onLongPressEnd: (details) {
+                                    final RenderObject? overlay = Overlay.of(
+                                      context,
+                                    ).context.findRenderObject();
+                                    final RenderBox referenceBox =
+                                        context.findRenderObject() as RenderBox;
+                                    var tapPosition = referenceBox
+                                        .globalToLocal(details.globalPosition);
+                                    showMenu(
+                                      context: context,
+                                      position: RelativeRect.fromRect(
+                                        Rect.fromLTWH(
+                                          tapPosition.dx,
+                                          tapPosition.dy,
+                                          30,
+                                          30,
+                                        ),
+                                        Rect.fromLTWH(
+                                          0,
+                                          0,
+                                          overlay!.paintBounds.size.width,
+                                          overlay.paintBounds.size.height,
+                                        ),
+                                      ),
+                                      initialValue:
+                                          FontWeight.values[property
+                                              .getFontWeight(paragraph)],
+                                      items: List.generate(
+                                        FontWeight.values.length,
+                                        (index) {
+                                          var text = ((index + 1) * 100)
+                                              .toString();
+                                          if (index == 3) {
+                                            text = AppLocalizations.of(context)
+                                                .normal;
+                                          } else if (index == 6) {
+                                            text = AppLocalizations.of(context)
+                                                .bold;
+                                          }
+                                          return PopupMenuItem(
+                                            value: FontWeight.values[index],
+                                            child: Text(text),
+                                            onTap: () {
+                                              updateSpan(
+                                                (value) => value.copyWith(
+                                                  fontWeight: index,
+                                                ),
+                                              );
+                                              Navigator.pop(context);
+                                            },
+                                          );
+                                        },
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                              Tooltip(
+                                message: AppLocalizations.of(context).italic,
+                                child: const PhosphorIcon(
+                                  PhosphorIconsLight.textItalic,
+                                  textDirection: .ltr,
+                                ),
+                              ),
+                              const Tooltip(
+                                message: 'Underline',
+                                child: PhosphorIcon(
+                                  PhosphorIconsLight.textUnderline,
+                                  textDirection: .ltr,
+                                ),
+                              ),
+                              Tooltip(
+                                message: AppLocalizations.of(context)
+                                    .strikethrough,
+                                child: const PhosphorIcon(
+                                  PhosphorIconsLight.textStrikethrough,
+                                  textDirection: .ltr,
+                                ),
+                              ),
+                            ],
+                            onPressed: (current) => switch (current) {
+                              0 => updateSpan(
+                                (value) => value.copyWith(
+                                  fontWeight:
+                                      property.getFontWeight(paragraph) ==
+                                          text.kFontWeightNormal
+                                      ? text.kFontWeightBold
+                                      : text.kFontWeightNormal,
+                                ),
+                              ),
+                              1 => updateSpan(
+                                (value) => value.copyWith(
+                                  italic: !property.getItalic(paragraph),
+                                ),
+                              ),
+                              2 => updateSpan(
+                                (value) => value.copyWith(
+                                  underline: !property.getUnderline(paragraph),
+                                ),
+                              ),
+                              3 => updateSpan(
+                                (value) => value.copyWith(
+                                  lineThrough: !property.getLineThrough(
+                                    paragraph,
+                                  ),
+                                ),
+                              ),
+                              _ => null,
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Directionality(
+                          textDirection: .ltr,
+                          child: ToggleButtons(
+                            isSelected: [isBulleted, isNumbered],
+                            onPressed: value.element == null
+                                ? null
+                                : (index) => _toggleTextList(
+                                    value,
+                                    numbered: index == 1,
+                                  ),
+                            children: const [
+                              Tooltip(
+                                message: 'Bullet list',
+                                child: PhosphorIcon(
+                                  PhosphorIconsLight.listBullets,
+                                  textDirection: .ltr,
+                                ),
+                              ),
+                              Tooltip(
+                                message: 'Numbered list',
+                                child: PhosphorIcon(
+                                  PhosphorIconsLight.listNumbers,
+                                  textDirection: .ltr,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        InkWell(
+                          borderRadius: const BorderRadius.all(
+                            Radius.circular(32),
+                          ),
+                          child: Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: property
+                                  .getColor(
+                                    paragraph,
+                                    value.labelElement?.foreground ??
+                                        value.tool.foreground,
+                                  )
+                                  .toColor(),
+                              border: Border.all(
+                                color: Theme.of(context).primaryColor,
+                                width: 2,
+                              ),
+                              borderRadius: const BorderRadius.all(
+                                Radius.circular(32),
+                              ),
+                            ),
+                          ),
+                          onTap: () async {
+                            final result = await showDialog<SRGBColor>(
+                              context: context,
+                              builder: (_) => ColorPalettePickerDialog(
+                                value: property.getColor(
+                                  paragraph,
+                                  value.labelElement?.foreground ??
+                                      value.tool.foreground,
+                                ),
+                                bloc: context.read<DocumentBloc>(),
+                              ),
+                            );
+                            if (result == null) return;
+                            updateSpan(
+                              (value) => value.copyWith(
+                                color: result.withValues(
+                                  a: widget.value.tool.foreground.a,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 72,
+                          child: TextFormField(
+                            decoration: InputDecoration(
+                              labelText: AppLocalizations.of(context).size,
+                              filled: true,
+                              floatingLabelAlignment:
+                                  FloatingLabelAlignment.center,
+                              alignLabelWithHint: true,
+                            ),
+                            textAlign: .center,
+                            keyboardType: TextInputType.number,
+                            controller: _sizeController,
+                            onFieldSubmitted: (current) {
+                              updateSpan(
+                                (value) => value.copyWith(
+                                  size:
+                                      parseDoubleInput(current) ??
+                                      property.size,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    MarkdownContext value => Row(
+                      children: [
+                        ToggleButtons(
+                          isSelected: markdownSpanTools
+                              .map(
+                                (e) =>
+                                    value.element != null &&
+                                    _isSelectionWrapped(
+                                      currentText,
+                                      value.selection,
+                                      e.$3,
+                                      e.$4,
+                                    ),
+                              )
+                              .toList(),
+                          onPressed: value.element == null
+                              ? null
+                              : (index) {
+                                  final tool = markdownSpanTools[index];
+                                  _toggleMarkdownWrap(value, tool.$3, tool.$4);
+                                },
+                          children: markdownSpanTools
+                              .map(
+                                (e) =>
+                                    Tooltip(message: e.$2, child: Icon(e.$1)),
+                              )
+                              .toList(),
+                        ),
+                        const SizedBox(width: 8),
+                        ToggleButtons(
+                          isSelected: [isBulleted, isNumbered],
+                          onPressed: value.element == null
+                              ? null
+                              : (index) => _toggleMarkdownList(
+                                  value,
+                                  numbered: index == 1,
+                                ),
+                          children: const [
+                            Tooltip(
+                              message: 'Bullet list',
+                              child: PhosphorIcon(
+                                PhosphorIconsLight.listBullets,
+                                textDirection: .ltr,
+                              ),
+                            ),
+                            Tooltip(
+                              message: 'Numbered list',
+                              child: PhosphorIcon(
+                                PhosphorIconsLight.listNumbers,
+                                textDirection: .ltr,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(width: 8),
+                        ToggleButtons(
+                          isSelected: markdownParagraphTools
+                              .map((e) => linePrefix.startsWith('${e.$3} '))
+                              .toList(),
+                          onPressed: value.element == null
+                              ? null
+                              : (index) {
+                                  final current = markdownParagraphTools[index];
+                                  final prefix = current.$3;
+                                  final text = value.text;
+                                  if (text == null) return;
+                                  final enabled = linePrefix.startsWith(
+                                    '$prefix ',
+                                  );
+                                  final newText = enabled
+                                      ? text.replaceRange(
+                                          activeLineStart,
+                                          activeLineStart + prefix.length + 1,
+                                          '',
+                                        )
+                                      : text.replaceRange(
+                                          activeLineStart,
+                                          activeLineStart,
+                                          '$prefix ',
+                                        );
+                                  final delta =
+                                      (prefix.length + 1) * (enabled ? -1 : 1);
+                                  final newSelection =
+                                      (value.selection.start + delta).clamp(
+                                        0,
+                                        newText.length,
+                                      );
+                                  widget.onChanged(
+                                    value.copyWith(
+                                      element: value.element?.copyWith(
+                                        text: newText,
+                                      ),
+                                      selection: .collapsed(
+                                        offset: newSelection,
+                                      ),
+                                    ),
+                                  );
+                                },
+                          children: markdownParagraphTools
+                              .map(
+                                (e) =>
+                                    Tooltip(message: e.$2, child: Icon(e.$1)),
+                              )
+                              .toList(),
+                        ),
+                      ],
+                    ),
+                  },
+                ),
+                const SizedBox(height: 36, child: VerticalDivider()),
+                if (value is TextContext) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4.0),
+                    child: Row(
+                      children: [
+                        Directionality(
+                          textDirection: .ltr,
+                          child: ToggleButtons(
+                            isSelected: text.HorizontalAlignment.values
+                                .map((e) => e == paragraph.alignment)
+                                .toList(),
+                            children: const [
+                              PhosphorIconsLight.textAlignLeft,
+                              PhosphorIconsLight.textAlignCenter,
+                              PhosphorIconsLight.textAlignRight,
+                              PhosphorIconsLight.textAlignJustify,
+                            ].map((e) => PhosphorIcon(e)).toList(),
+                            onPressed: (current) {
+                              final newParagraph = paragraph.copyWith(
+                                alignment:
+                                    text.HorizontalAlignment.values[current],
+                              );
+                              widget.onChanged(
+                                value.copyWith(
+                                  forcedProperty: newParagraph,
+                                  element: value.element?.copyWith.area
+                                      .paragraph(property: newParagraph),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FontStyleField(
+                          fontFamily: fontFamily,
+                          fontFamilyFallback: fontFallback
+                              .where((font) => font != fontFamily)
+                              .toList(),
+                          onFontFamilyChanged: (font) =>
+                              updateFont(family: font),
+                          onFontFamilyFallbackChanged: (fallback) =>
+                              updateFont(fallback: fallback),
+                          compact: true,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4.0),
                   child: Row(
@@ -580,352 +1241,6 @@ class _LabelToolbarViewState extends State<LabelToolbarView> {
                       ],
                     ],
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4.0),
-                  child: switch (value) {
-                    TextContext value => Row(
-                      children: [
-                        /*ToggleButtons(
-                          isSelected: text.VerticalAlignment.values
-                              .map((e) =>
-                                  e == value.area?.areaProperty.alignment)
-                              .toList(),
-                          onPressed: value.element == null
-                              ? null
-                              : (align) {
-                                  onChanged(value.copyWith(
-                                    element: value.element!.copyWith(
-                                      area: value.element!.area.copyWith(
-                                        areaProperty: value
-                                            .element!.area.areaProperty
-                                            .copyWith(
-                                          alignment: text
-                                              .VerticalAlignment.values[align],
-                                        ),
-                                      ),
-                                    ),
-                                  ));
-                                },
-                          children: const [
-                            PhosphorIcon(PhosphorIconsLight.alignTop),
-                            PhosphorIcon(PhosphorIconsLight.alignCenterVertical),
-                            PhosphorIcon(PhosphorIconsLight.alignBottom),
-                          ],
-                        ),
-                        const SizedBox(width: 16),*/
-                        Directionality(
-                          textDirection: .ltr,
-                          child: ToggleButtons(
-                            isSelected: text.HorizontalAlignment.values
-                                .map((e) => e == paragraph.alignment)
-                                .toList(),
-                            children: const [
-                              PhosphorIconsLight.textAlignLeft,
-                              PhosphorIconsLight.textAlignCenter,
-                              PhosphorIconsLight.textAlignRight,
-                              PhosphorIconsLight.textAlignJustify,
-                            ].map((e) => PhosphorIcon(e)).toList(),
-                            onPressed: (current) {
-                              final newParagraph = paragraph.copyWith(
-                                alignment:
-                                    text.HorizontalAlignment.values[current],
-                              );
-                              widget.onChanged(
-                                value.copyWith(
-                                  forcedProperty: newParagraph,
-                                  element: value.element?.copyWith.area
-                                      .paragraph(property: newParagraph),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 16),
-                        FontStyleField(
-                          fontFamily: fontFamily,
-                          fontFamilyFallback: fontFallback
-                              .where((font) => font != fontFamily)
-                              .toList(),
-                          onFontFamilyChanged: (font) =>
-                              updateFont(family: font),
-                          onFontFamilyFallbackChanged: (fallback) =>
-                              updateFont(fallback: fallback),
-                          compact: true,
-                        ),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 100,
-                          child: TextFormField(
-                            decoration: InputDecoration(
-                              labelText: AppLocalizations.of(context).size,
-                              filled: true,
-                              floatingLabelAlignment:
-                                  FloatingLabelAlignment.center,
-                              alignLabelWithHint: true,
-                            ),
-                            textAlign: .center,
-                            keyboardType: TextInputType.number,
-                            controller: _sizeController,
-                            onFieldSubmitted: (current) {
-                              updateSpan(
-                                (value) => value.copyWith(
-                                  size:
-                                      parseDoubleInput(current) ??
-                                      property?.size,
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 16),
-                        InkWell(
-                          borderRadius: const BorderRadius.all(
-                            Radius.circular(32),
-                          ),
-                          child: Container(
-                            width: 42,
-                            height: 42,
-                            decoration: BoxDecoration(
-                              color: property!.getColor(paragraph).toColor(),
-                              border: Border.all(
-                                color: Theme.of(context).primaryColor,
-                                width: 2,
-                              ),
-                              borderRadius: const BorderRadius.all(
-                                Radius.circular(32),
-                              ),
-                            ),
-                          ),
-                          onTap: () async {
-                            final result = await showDialog<SRGBColor>(
-                              context: context,
-                              builder: (_) => ColorPalettePickerDialog(
-                                value: property.getColor(paragraph),
-                                bloc: context.read<DocumentBloc>(),
-                              ),
-                            );
-                            if (result == null) return;
-                            updateSpan(
-                              (value) => value.copyWith(
-                                color: result.withValues(
-                                  a: widget.value.tool.foreground.a,
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        const SizedBox(width: 16),
-                        Directionality(
-                          textDirection: .ltr,
-                          child: ToggleButtons(
-                            isSelected: [
-                              property.getFontWeight(paragraph) !=
-                                  text.kFontWeightNormal,
-                              property.getItalic(paragraph),
-                              property.getUnderline(paragraph),
-                            ],
-                            children: [
-                              GestureDetector(
-                                child: const PhosphorIcon(
-                                  PhosphorIconsLight.textB,
-                                  textDirection: .ltr,
-                                ),
-                                onLongPressEnd: (details) {
-                                  final RenderObject? overlay = Overlay.of(
-                                    context,
-                                  ).context.findRenderObject();
-                                  final RenderBox referenceBox =
-                                      context.findRenderObject() as RenderBox;
-                                  var tapPosition = referenceBox.globalToLocal(
-                                    details.globalPosition,
-                                  );
-                                  showMenu(
-                                    context: context,
-                                    position: RelativeRect.fromRect(
-                                      Rect.fromLTWH(
-                                        tapPosition.dx,
-                                        tapPosition.dy,
-                                        30,
-                                        30,
-                                      ),
-                                      Rect.fromLTWH(
-                                        0,
-                                        0,
-                                        overlay!.paintBounds.size.width,
-                                        overlay.paintBounds.size.height,
-                                      ),
-                                    ),
-                                    initialValue:
-                                        FontWeight.values[property
-                                            .getFontWeight(paragraph)],
-                                    items: List.generate(
-                                      FontWeight.values.length,
-                                      (index) {
-                                        var text = ((index + 1) * 100)
-                                            .toString();
-                                        if (index == 3) {
-                                          text = AppLocalizations.of(context)
-                                              .normal;
-                                        } else if (index == 6) {
-                                          text = AppLocalizations.of(context)
-                                              .bold;
-                                        }
-                                        return PopupMenuItem(
-                                          value: FontWeight.values[index],
-                                          child: Text(text),
-                                          onTap: () {
-                                            updateSpan(
-                                              (value) => value.copyWith(
-                                                fontWeight: index,
-                                              ),
-                                            );
-                                            Navigator.pop(context);
-                                          },
-                                        );
-                                      },
-                                    ),
-                                  );
-                                },
-                              ),
-                              const PhosphorIcon(
-                                PhosphorIconsLight.textItalic,
-                                textDirection: .ltr,
-                              ),
-                              const PhosphorIcon(
-                                PhosphorIconsLight.textUnderline,
-                                textDirection: .ltr,
-                              ),
-                            ],
-                            onPressed: (current) => switch (current) {
-                              0 => updateSpan(
-                                (value) => value.copyWith(
-                                  fontWeight:
-                                      property.getFontWeight(paragraph) ==
-                                          text.kFontWeightNormal
-                                      ? text.kFontWeightBold
-                                      : text.kFontWeightNormal,
-                                ),
-                              ),
-                              1 => updateSpan(
-                                (value) => value.copyWith(
-                                  italic: !property.getItalic(paragraph),
-                                ),
-                              ),
-                              2 => updateSpan(
-                                (value) => value.copyWith(
-                                  underline: !property.getUnderline(paragraph),
-                                ),
-                              ),
-                              _ => null,
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                    MarkdownContext value => Row(
-                      children: [
-                        ToggleButtons(
-                          isSelected: markdownParagraphTools
-                              .map((e) => linePrefix.startsWith('${e.$3} '))
-                              .toList(),
-                          onPressed: value.element == null
-                              ? null
-                              : (index) {
-                                  final current = markdownParagraphTools[index];
-                                  final prefix = current.$3;
-                                  final text = value.text;
-                                  if (text == null) return;
-                                  final enabled = linePrefix.startsWith(
-                                    '$prefix ',
-                                  );
-                                  final newText = enabled
-                                      ? text.replaceRange(
-                                          lineIndex + 1,
-                                          lineIndex + 2 + prefix.length,
-                                          '',
-                                        )
-                                      : text.replaceRange(
-                                          lineIndex + 1,
-                                          lineIndex + 1,
-                                          '$prefix ',
-                                        );
-                                  var newSelection =
-                                      value.selection.start +
-                                      (prefix.length + 1) * (enabled ? -1 : 1);
-                                  widget.onChanged(
-                                    value.copyWith(
-                                      element: value.element?.copyWith(
-                                        text: newText,
-                                      ),
-                                      selection: .collapsed(
-                                        offset: newSelection,
-                                      ),
-                                    ),
-                                  );
-                                },
-                          children: markdownParagraphTools
-                              .map(
-                                (e) =>
-                                    Tooltip(message: e.$2, child: Icon(e.$1)),
-                              )
-                              .toList(),
-                        ),
-                        const SizedBox(width: 16),
-                        ToggleButtons(
-                          isSelected: markdownSpanTools
-                              .map((e) => false)
-                              .toList(),
-                          onPressed: value.element == null
-                              ? null
-                              : (index) {
-                                  final current = markdownSpanTools[index];
-                                  final prefix = current.$3;
-                                  final selection = value.selection;
-                                  final text = value.text;
-                                  if (text == null) return;
-                                  final newText =
-                                      text.substring(0, selection.start) +
-                                      prefix +
-                                      text.substring(
-                                        selection.start,
-                                        value.selection.end,
-                                      ) +
-                                      prefix +
-                                      text.substring(selection.end);
-                                  widget.onChanged(
-                                    value.copyWith(
-                                      element: value.element?.copyWith(
-                                        text: newText,
-                                      ),
-                                      selection: selection.isCollapsed
-                                          ? TextSelection.collapsed(
-                                              offset:
-                                                  selection.start +
-                                                  prefix.length,
-                                            )
-                                          : TextSelection(
-                                              baseOffset: selection.start,
-                                              extentOffset:
-                                                  selection.end +
-                                                  prefix.length * 2,
-                                              affinity: selection.affinity,
-                                              isDirectional:
-                                                  selection.isDirectional,
-                                            ),
-                                    ),
-                                  );
-                                },
-                          children: markdownSpanTools
-                              .map(
-                                (e) =>
-                                    Tooltip(message: e.$2, child: Icon(e.$1)),
-                              )
-                              .toList(),
-                        ),
-                      ],
-                    ),
-                  },
                 ),
               ],
             ),

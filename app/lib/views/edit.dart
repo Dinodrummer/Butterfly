@@ -1,6 +1,8 @@
 import 'package:butterfly/bloc/document_bloc.dart';
 import 'package:butterfly/cubits/editor_controller.dart';
 import 'package:butterfly/dialogs/import/add.dart';
+import 'package:butterfly/handlers/handler.dart';
+import 'package:butterfly/helpers/color.dart';
 import 'package:butterfly_api/butterfly_api.dart';
 import 'package:butterfly/services/import.dart';
 import 'package:butterfly/visualizer/tool.dart';
@@ -428,6 +430,43 @@ class _EditToolbarState extends State<EditToolbar> {
                   bloc.add(ToolReordered(id, newIndex));
                 },
               ),
+              if (!tools.any((t) => t is LabelTool))
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4.0),
+                    child: Center(
+                      child: SizedBox.square(
+                        dimension: size,
+                        child: OptionButton(
+                          tooltip: LabelTool().getLocalizedName(context),
+                          icon: _buildIcon(PhosphorIconsLight.textT, size),
+                          selectedIcon: _buildIcon(
+                            PhosphorIconsFill.textT,
+                            size,
+                          ),
+                          onPressed: () {
+                            final background =
+                                state.page.backgrounds.firstOrNull
+                                    ?.defaultColor ??
+                                SRGBColor.white;
+                            final labelTool = updateToolDefaultColor(
+                              LabelTool(id: createUniqueId()),
+                              background,
+                            );
+                            bloc.add(ToolCreated(labelTool));
+                            cubit.toolCubit.changeTool(
+                              cubit,
+                              bloc,
+                              index: tools.length,
+                              context: context,
+                              handler: Handler.fromTool(labelTool),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               SliverToBoxAdapter(
                 child: BlocBuilder<WindowCubit, WindowState>(
                   builder: (context, windowState) {

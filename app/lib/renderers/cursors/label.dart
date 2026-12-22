@@ -131,12 +131,20 @@ class LabelSelectionCursor extends Renderer<LabelContext> {
 
     final rect = element.getRect();
     if (rect != null) {
-      canvas.drawRect(
-        rect.inflate(4),
+      final minWidth = 28 / transform.size;
+      final displayRect = rect.width < minWidth
+          ? Rect.fromLTWH(rect.left, rect.top, minWidth, rect.height)
+          : rect;
+      final inflateAmount = 4 / transform.size;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          displayRect.inflate(inflateAmount),
+          Radius.circular(4 / transform.size),
+        ),
         Paint()
-          ..color = color
+          ..color = color.withValues(alpha: 0.75)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 3 / transform.size
+          ..strokeWidth = 1.75 / transform.size
           ..strokeCap = StrokeCap.round
           ..strokeJoin = StrokeJoin.round
           ..isAntiAlias = true,
