@@ -25,6 +25,7 @@ class _ViewportInputCoordinator {
   int _gesturePointerCount = 0;
   Offset? _gestureFocalPoint;
   bool _needsGestureRebase = false;
+  int _pinchUpdateCount = 0;
   bool? _handlerHandlesScaleGesture;
   Handler? _gestureHandler;
   RulerHandler? _ruler;
@@ -511,6 +512,7 @@ class _ViewportInputCoordinator {
     _isTouchScaleGesture = details.kind == .touch;
     _gesturePointerCount = details.pointerCount;
     _gestureFocalPoint = details.localFocalPoint;
+    _pinchUpdateCount = 0;
     // When starting directly with a 2+ finger touch pinch, rebase on the first
     // update so unsettled initial focal/scale/rotation deltas cannot jump.
     _needsGestureRebase = _isTouchScaleGesture && details.pointerCount >= 2;
@@ -591,16 +593,7 @@ class _ViewportInputCoordinator {
     final isFocalJump =
         !computedDelta.isFinite ||
         (isTouchPinch && rawDistance > maxTouchDelta);
-    if (isTouchPinch && rawDistance > 25) {
-      logPinchEvent(
-        'UPDATE ptr=${details.pointerCount} '
-        'delta=${computedDelta.dx.toStringAsFixed(1)},'
-        '${computedDelta.dy.toStringAsFixed(1)} '
-        'raw=${details.focalPointDelta.dx.toStringAsFixed(1)},'
-        '${details.focalPointDelta.dy.toStringAsFixed(1)} '
-        'jump=$isFocalJump scale=${details.scale.toStringAsFixed(3)}',
-      );
-    }
+    final before = cubit.transformCubit.state;
     if (!isFocalJump) {
       cubit.transformCubit.moveConstrained(
         cubit.transformCubit.state.localToGlobalDelta(-computedDelta) *
@@ -636,6 +629,31 @@ class _ViewportInputCoordinator {
         currentArea: input.state.currentArea,
       );
       _gestureScale = details.scale;
+    }
+    final after = cubit.transformCubit.state;
+    if (isTouchPinch) {
+      final screenShiftY = (after.position.dy - before.position.dy).abs() * after.size;
+      final screenShiftX = (after.position.dx - before.position.dx).abs() * after.size;
+      final scaleRatio = before.size > 0 ? after.size / before.size : 1.0;
+      _pinchUpdateCount++;
+      if (_pinchUpdateCount <= 8 ||
+          screenShiftY > 12 ||
+          screenShiftX > 12 ||
+          (scaleRatio - 1).abs() > 0.08) {
+        logPinchEvent(
+          'CAM #$_pinchUpdateCount '
+          'pos=${before.position.dx.toStringAsFixed(1)},${before.position.dy.toStringAsFixed(1)}'
+          '->${after.position.dx.toStringAsFixed(1)},${after.position.dy.toStringAsFixed(1)} '
+          'sz=${before.size.toStringAsFixed(3)}->${after.size.toStringAsFixed(3)} '
+          'rot=${before.rotation.toStringAsFixed(3)}->${after.rotation.toStringAsFixed(3)} '
+          'focal=${details.localFocalPoint.dx.toStringAsFixed(1)},${details.localFocalPoint.dy.toStringAsFixed(1)} '
+          'd=${computedDelta.dx.toStringAsFixed(1)},${computedDelta.dy.toStringAsFixed(1)} '
+          'raw=${details.focalPointDelta.dx.toStringAsFixed(1)},${details.focalPointDelta.dy.toStringAsFixed(1)} '
+          'sc=${details.scale.toStringAsFixed(3)} '
+          'area=${input.state.currentArea != null} '
+          'jump=$isFocalJump',
+        );
+      }
     }
     _delayBakeUnlessSmooth(settings, input.delayBake);
   });

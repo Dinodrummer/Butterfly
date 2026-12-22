@@ -741,6 +741,16 @@ class SelectHandler extends Handler<SelectTool> {
     };
   }
 
+  void selectElements(
+    List<Renderer<PadElement>> elements,
+    EventContext context,
+  ) {
+    _selectionManager.resetTransform();
+    _selected = List<Renderer<PadElement>>.from(elements);
+    _updateSelectionRect();
+    context.refresh();
+  }
+
   void clearSelection(DocumentBloc bloc) {
     _selected.clear();
     _updateSelectionRect();

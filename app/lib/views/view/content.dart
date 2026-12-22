@@ -105,8 +105,53 @@ class _LoadedViewport extends StatelessWidget {
           recognizer.onTapDown = (details) => input.handleGesture(() {
             getHandler().onTapDown(details, getEventContext());
           });
-          recognizer.onTapUp = (details) => input.handleGesture(() {
-            getHandler().onTapUp(details, getEventContext());
+          recognizer.onTapUp = (details) => input.handleGesture(() async {
+            final handler = getHandler();
+            if (details.kind == PointerDeviceKind.touch &&
+                handler is! SelectHandler &&
+                !cubit.isEditingText) {
+              final docState = bloc.state;
+              if (docState is DocumentLoadSuccess) {
+                final transform = cubit.transformCubit.state;
+                final globalPos = transform.localToGlobal(details.localPosition);
+                final settings = context.read<SettingsCubit>().state;
+                final locks = cubit.viewCubit.state.locks;
+                final radius =
+                    max(12.0, settings.selectSensitivity * 2.0) /
+                    transform.size;
+                final hits = await bloc.rayCast(
+                  globalPos,
+                  radius,
+                  useCollection: locks.lockCollection,
+                  useLayer: locks.lockLayer,
+                );
+                final hit = hits.lastOrNull;
+                if (hit != null && context.mounted && !bloc.isClosed) {
+                  final selectHandler = SelectHandler(SelectTool());
+                  final eventContext = getEventContext();
+                  selectHandler.selectElements([hit], eventContext);
+                  final foregrounds = selectHandler.createForegrounds(
+                    cubit,
+                    docState.data,
+                    docState.page,
+                    docState.info,
+                    docState.currentArea,
+                  );
+                  cubit.toolCubit.setTemporaryTool(
+                    handler: selectHandler,
+                    index: null,
+                    foregrounds: foregrounds,
+                    toolbar: await selectHandler.getToolbar(bloc),
+                    cursor: selectHandler.cursor,
+                    rendererStates: selectHandler.rendererStates,
+                    temporaryState: TemporaryState.allowClick,
+                  );
+                  cubit.inputCubit.removeButtons();
+                  return;
+                }
+              }
+            }
+            handler.onTapUp(details, getEventContext());
             cubit.inputCubit.removeButtons();
           });
           recognizer.onSecondaryTapUp = (details) => input.handleGesture(() {
