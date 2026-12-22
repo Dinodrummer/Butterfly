@@ -18,6 +18,7 @@ import 'package:butterfly/helpers/page.dart';
 import 'package:butterfly/helpers/point.dart';
 import 'package:butterfly/helpers/rect.dart';
 import 'package:butterfly/models/cursor.dart';
+import 'package:butterfly/renderers/cursors/pen.dart';
 import 'package:butterfly/renderers/foregrounds/area.dart';
 import 'package:butterfly/renderers/foregrounds/select.dart';
 import 'package:butterfly/services/export.dart';

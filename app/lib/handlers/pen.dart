@@ -18,6 +18,7 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
   // Variable to store the current position of the pointer
   Offset? lastPosit;
   Offset? localPos;
+  Offset? _cursorPos;
 
   PenHandler(super.data);
 
@@ -29,14 +30,17 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     DocumentPage page,
     DocumentInfo info, [
     Area? currentArea,
-  ]) => [...elements.values, ..._submittedElements]
-      .map(
-        (e) => e.points.length > 1
-            ? PenRenderer(e.copyWith(id: createUniqueId()))
-            : null,
-      )
-      .whereType<Renderer>()
-      .toList();
+  ]) => [
+    ...([...elements.values, ..._submittedElements]
+        .map(
+          (e) => e.points.length > 1
+              ? PenRenderer(e.copyWith(id: createUniqueId()))
+              : null,
+        )
+        .whereType<Renderer>()),
+    if (_cursorPos != null && !(_hideCursorWhileDrawing && elements.isNotEmpty))
+      PenCursor(ToolCursorData(data.property.strokeWidth, _cursorPos!)),
+  ];
 
   // Reset the input for the handler.
   @override
@@ -223,12 +227,26 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     if (refresh) unawaited(bloc.delayedRefreshForegrounds());
   }
 
+  @override
+  void onPointerHover(PointerHoverEvent event, EventContext context) {
+    _cursorPos = event.localPosition;
+    context.refreshForegrounds();
+  }
+
+  @override
+  void onPointerExit(PointerExitEvent event, EventContext context) {
+    if (_cursorPos == null) return;
+    _cursorPos = null;
+    context.refreshForegrounds();
+  }
+
   // This function is called when the pointer is pressed down.
   @override
   void onPointerDown(PointerDownEvent event, EventContext context) {
     final cubit = context.getEditorController();
     cubit.rendererCubit.cancelDelayedBake();
     isDrawing = true;
+    _cursorPos = event.localPosition;
     changeStartedDrawing(context);
     _hideCursorWhileDrawing = context.getSettings().hideCursorWhileDrawing;
     if (cubit.inputCubit.moveEnabled && event.kind != .stylus) {
@@ -251,6 +269,7 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
 
   @override
   void onPointerMove(PointerMoveEvent event, EventContext context) {
+    _cursorPos = event.localPosition;
     if (!isDrawing) return;
     // Check if the pointer has not moved
     if (lastPosit == event.localPosition) return;
@@ -516,9 +535,7 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
       data.copyWith(property: data.property.copyWith(strokeWidth: width));
 
   @override
-  MouseCursor get cursor => (_hideCursorWhileDrawing && elements.isNotEmpty)
-      ? SystemMouseCursors.none
-      : SystemMouseCursors.precise;
+  MouseCursor get cursor => SystemMouseCursors.none;
 
   @override
   Map<String, RendererState> get rendererStates => Map.fromEntries(

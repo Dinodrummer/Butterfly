@@ -2,6 +2,7 @@ part of 'handler.dart';
 
 class LaserHandler extends Handler<LaserTool> with ColoredHandler {
   bool _hideCursorWhileDrawing = false;
+  Offset? _cursorPos;
   final Map<int, PenElement> _elements = {};
   final List<PenElement> _submittedElements = [];
   DateTime? _lastChanged;
@@ -87,6 +88,9 @@ class LaserHandler extends Handler<LaserTool> with ColoredHandler {
       return null;
     }).nonNulls,
     ..._getSubmitted().map((e) => PenRenderer(e)),
+    if (_cursorPos != null &&
+        !(_hideCursorWhileDrawing && _elements.isNotEmpty))
+      PenCursor(ToolCursorData(data.strokeWidth, _cursorPos!)),
   ];
 
   @override
@@ -173,7 +177,21 @@ class LaserHandler extends Handler<LaserTool> with ColoredHandler {
   }
 
   @override
+  void onPointerHover(PointerHoverEvent event, EventContext context) {
+    _cursorPos = event.localPosition;
+    context.refreshForegrounds();
+  }
+
+  @override
+  void onPointerExit(PointerExitEvent event, EventContext context) {
+    if (_cursorPos == null) return;
+    _cursorPos = null;
+    context.refreshForegrounds();
+  }
+
+  @override
   void onPointerDown(PointerDownEvent event, EventContext context) {
+    _cursorPos = event.localPosition;
     changeStartedDrawing(context);
     _hideCursorWhileDrawing = context.getSettings().hideCursorWhileDrawing;
     context.refreshForegrounds();
@@ -198,6 +216,7 @@ class LaserHandler extends Handler<LaserTool> with ColoredHandler {
     PointerMoveEvent event,
     EventContext context,
   ) async {
+    _cursorPos = event.localPosition;
     addPoint(
       context.buildContext,
       event.pointer,
@@ -221,7 +240,5 @@ class LaserHandler extends Handler<LaserTool> with ColoredHandler {
   LaserTool setStrokeWidth(double width) => data.copyWith(strokeWidth: width);
 
   @override
-  MouseCursor get cursor => (_hideCursorWhileDrawing && _elements.isNotEmpty)
-      ? SystemMouseCursors.none
-      : SystemMouseCursors.precise;
+  MouseCursor get cursor => SystemMouseCursors.none;
 }
