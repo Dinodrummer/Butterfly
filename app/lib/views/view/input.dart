@@ -29,6 +29,12 @@ class _ViewportInputCoordinator {
   CameraTransform? _lastPinchAfterTransform;
   Offset? _lastPinchFocal;
   int _signalLogCount = 0;
+  final Map<int, Offset> _touchPositions = {};
+  final Set<int> _touchMovedSincePinchEmit = {};
+  ScaleUpdateDetails? _pendingPinchDetails;
+  Timer? _pinchFlushTimer;
+  Offset? _prevRawPinchFocal;
+  Offset? _prevSmoothPinchFocal;
   bool? _handlerHandlesScaleGesture;
   Handler? _gestureHandler;
   RulerHandler? _ruler;
@@ -66,6 +72,11 @@ class _ViewportInputCoordinator {
     _needsGestureRebase = false;
     _lastPinchAfterTransform = null;
     _lastPinchFocal = null;
+    _cancelPendingPinch();
+    _touchPositions.clear();
+    _touchMovedSincePinchEmit.clear();
+    _prevRawPinchFocal = null;
+    _prevSmoothPinchFocal = null;
     TransformCubit.tracePinchTransform = false;
     TransformCubit.activePinchSource = 'other';
     _heldShortcutKeyId = null;
@@ -248,6 +259,10 @@ class _ViewportInputCoordinator {
     }
 
     _pointerKinds[event.pointer] = event.kind;
+    if (event.kind == .touch) {
+      _touchPositions[event.pointer] = event.localPosition;
+      _touchMovedSincePinchEmit.clear();
+    }
     cubit.inputCubit.addPointer(event.pointer);
     cubit.inputCubit.setButtons(event.buttons);
     final handler = getHandler();
@@ -322,6 +337,13 @@ class _ViewportInputCoordinator {
       return;
     }
     cubit.inputCubit.updateLastPosition(event.localPosition);
+    if (event.kind == .touch) {
+      final prevTouchPos = _touchPositions[event.pointer];
+      if (prevTouchPos != event.localPosition) {
+        _touchPositions[event.pointer] = event.localPosition;
+        _touchMovedSincePinchEmit.add(event.pointer);
+      }
+    }
     final ruler = _ruler;
     if (ruler != null && event.kind != .touch) {
       ruler.transformWithPointerMove(input.getEventContext(), event);
@@ -390,6 +412,11 @@ class _ViewportInputCoordinator {
     if (!_isCurrentInput(generation)) return;
     cubit.inputCubit.removePointer(event.pointer);
     _pointerKinds.remove(event.pointer);
+    _touchPositions.remove(event.pointer);
+    _touchMovedSincePinchEmit.remove(event.pointer);
+    if (_touchPositions.length < 2) {
+      _cancelPendingPinch();
+    }
     if (wasRulerInteraction) cubit.inputCubit.removeButtons();
     if (cubit.inputCubit.state.pointers.isEmpty) {
       cubit.toolCubit.resetReleaseHandler(input.bloc, cubit.rendererCubit);
@@ -436,6 +463,11 @@ class _ViewportInputCoordinator {
     input.getHandler().onPointerCancel(event, input.getEventContext());
     cubit.inputCubit.removePointer(event.pointer);
     _pointerKinds.remove(event.pointer);
+    _touchPositions.remove(event.pointer);
+    _touchMovedSincePinchEmit.remove(event.pointer);
+    if (_touchPositions.length < 2) {
+      _cancelPendingPinch();
+    }
     cubit.inputCubit.removeButtons();
     if (cubit.inputCubit.state.pointers.isEmpty) {
       _handlerHandlesScaleGesture = null;
@@ -452,11 +484,21 @@ class _ViewportInputCoordinator {
     _rulerPointer = null;
   }
 
+  void _cancelPendingPinch() {
+    _pinchFlushTimer?.cancel();
+    _pinchFlushTimer = null;
+    _pendingPinchDetails = null;
+  }
+
   void _rebaseScaleGesture(ScaleUpdateDetails details) {
+    _cancelPendingPinch();
+    _touchMovedSincePinchEmit.clear();
     _gesturePointerCount = details.pointerCount;
     _gestureScale = details.scale;
     _gestureRotation = details.rotation;
     _gestureFocalPoint = details.localFocalPoint;
+    _prevRawPinchFocal = details.localFocalPoint;
+    _prevSmoothPinchFocal = details.localFocalPoint;
     _pendingTouchRotation = 0;
     _needsGestureRebase = false;
   }
@@ -523,6 +565,10 @@ class _ViewportInputCoordinator {
     _isTouchScaleGesture = details.kind == .touch;
     _gesturePointerCount = details.pointerCount;
     _gestureFocalPoint = details.localFocalPoint;
+    _prevRawPinchFocal = details.localFocalPoint;
+    _prevSmoothPinchFocal = details.localFocalPoint;
+    _cancelPendingPinch();
+    _touchMovedSincePinchEmit.clear();
     _pinchUpdateCount = 0;
     _lastPinchAfterTransform = null;
     _lastPinchFocal = null;
@@ -600,15 +646,67 @@ class _ViewportInputCoordinator {
       return;
     }
 
+    final isTouchPinch = _isTouchScaleGesture && details.pointerCount >= 2;
+    if (isTouchPinch && _touchMovedSincePinchEmit.length < details.pointerCount) {
+      // Wait for all active fingers to report before applying, avoiding the
+      // alternating half-updated focal sawtooth caused by unpaired Windows
+      // WM_POINTERUPDATE events.
+      _pendingPinchDetails = details;
+      _pinchFlushTimer ??= Timer(const Duration(milliseconds: 24), () {
+        _pinchFlushTimer = null;
+        final pending = _pendingPinchDetails;
+        _pendingPinchDetails = null;
+        if (pending == null || !_context.mounted) return;
+        unawaited(
+          handleGesture(() {
+            _applyScaleUpdate(pending, input, fromTimer: true);
+          }),
+        );
+      });
+      return;
+    }
+    _cancelPendingPinch();
+    _applyScaleUpdate(details, input, fromTimer: false);
+  });
+
+  void _applyScaleUpdate(
+    ScaleUpdateDetails details,
+    _PointerInputContext input, {
+    required bool fromTimer,
+  }) {
+    final cubit = input.cubit;
+    final settings = input.context.read<SettingsCubit>().state;
+    final isTouchPinch = _isTouchScaleGesture && details.pointerCount >= 2;
+    if (isTouchPinch) {
+      _touchMovedSincePinchEmit.clear();
+    }
+
     final panSensitivity = settings.panGestureSensitivity;
     final rotationDelta = details.rotation - _gestureRotation;
     _gestureRotation = details.rotation;
-    final prevFocal = _gestureFocalPoint;
-    _gestureFocalPoint = details.localFocalPoint;
+
+    final rawFocal = details.localFocalPoint;
+    final Offset focal;
+    if (isTouchPinch) {
+      // 2-sample moving average cancels residual odd/even digitizer Y bounce
+      // with only ~half a frame of latency while preserving exact camera math.
+      final prevRaw = _prevRawPinchFocal;
+      _prevRawPinchFocal = rawFocal;
+      focal = prevRaw == null
+          ? rawFocal
+          : Offset((prevRaw.dx + rawFocal.dx) / 2, (prevRaw.dy + rawFocal.dy) / 2);
+    } else {
+      focal = rawFocal;
+    }
+
+    final prevFocal = isTouchPinch
+        ? (_prevSmoothPinchFocal ?? _gestureFocalPoint)
+        : _gestureFocalPoint;
+    _prevSmoothPinchFocal = focal;
+    _gestureFocalPoint = focal;
     final computedDelta = (_isTouchScaleGesture && prevFocal != null)
-        ? details.localFocalPoint - prevFocal
+        ? focal - prevFocal
         : details.focalPointDelta;
-    final isTouchPinch = _isTouchScaleGesture && details.pointerCount >= 2;
     final maxTouchDelta = isTouchPinch ? 64.0 : 0.0;
     final rawDistance = computedDelta.distance;
     final isFocalJump =
@@ -635,7 +733,7 @@ class _ViewportInputCoordinator {
           before.rotation == 0 &&
           prevAfter.rotation == 0) {
         final prevDoc = prevAfter.localToGlobal(_lastPinchFocal!);
-        final curDoc = before.localToGlobal(details.localFocalPoint);
+        final curDoc = before.localToGlobal(focal);
         final errY = (curDoc.dy - prevDoc.dy) * before.size;
         final errX = (curDoc.dx - prevDoc.dx) * before.size;
         if (errY.abs() > 16 || errX.abs() > 16) {
@@ -643,7 +741,7 @@ class _ViewportInputCoordinator {
             'DOC_ERR #${_pinchUpdateCount + 1} '
             'errPx=${errX.toStringAsFixed(1)},${errY.toStringAsFixed(1)} '
             'prevF=${_lastPinchFocal!.dx.toStringAsFixed(1)},${_lastPinchFocal!.dy.toStringAsFixed(1)} '
-            'curF=${details.localFocalPoint.dx.toStringAsFixed(1)},${details.localFocalPoint.dy.toStringAsFixed(1)} '
+            'curF=${focal.dx.toStringAsFixed(1)},${focal.dy.toStringAsFixed(1)} '
             'd=${computedDelta.dx.toStringAsFixed(1)},${computedDelta.dy.toStringAsFixed(1)}',
             flush: true,
           );
@@ -675,7 +773,7 @@ class _ViewportInputCoordinator {
       try {
         cubit.transformCubit.rotateConstrained(
           delta * settings.rotationGestureSensitivity,
-          cursor: details.localFocalPoint,
+          cursor: focal,
           runtime: cubit,
         );
       } finally {
@@ -692,7 +790,7 @@ class _ViewportInputCoordinator {
       try {
         cubit.transformCubit.zoomConstrained(
           (scaleDelta - 1) * settings.zoomGestureSensitivity + 1,
-          cursor: details.localFocalPoint,
+          cursor: focal,
           runtime: cubit,
           currentArea: input.state.currentArea,
         );
@@ -704,7 +802,7 @@ class _ViewportInputCoordinator {
     final after = cubit.transformCubit.state;
     if (isTouchPinch) {
       _lastPinchAfterTransform = after;
-      _lastPinchFocal = details.localFocalPoint;
+      _lastPinchFocal = focal;
       final screenShiftY = (after.position.dy - before.position.dy).abs() * after.size;
       final screenShiftX = (after.position.dx - before.position.dx).abs() * after.size;
       final scaleRatio = before.size > 0 ? after.size / before.size : 1.0;
@@ -720,17 +818,17 @@ class _ViewportInputCoordinator {
           '->${after.position.dx.toStringAsFixed(1)},${after.position.dy.toStringAsFixed(1)} '
           'sz=${before.size.toStringAsFixed(3)}->${after.size.toStringAsFixed(3)} '
           'rot=${before.rotation.toStringAsFixed(3)}->${after.rotation.toStringAsFixed(3)} '
-          'focal=${details.localFocalPoint.dx.toStringAsFixed(1)},${details.localFocalPoint.dy.toStringAsFixed(1)} '
+          'focal=${focal.dx.toStringAsFixed(1)},${focal.dy.toStringAsFixed(1)} '
           'd=${computedDelta.dx.toStringAsFixed(1)},${computedDelta.dy.toStringAsFixed(1)} '
-          'raw=${details.focalPointDelta.dx.toStringAsFixed(1)},${details.focalPointDelta.dy.toStringAsFixed(1)} '
+          'raw=${rawFocal.dx.toStringAsFixed(1)},${rawFocal.dy.toStringAsFixed(1)} '
           'sc=${details.scale.toStringAsFixed(3)} '
-          'area=${input.state.currentArea != null} '
+          'tmr=$fromTimer '
           'jump=$isFocalJump',
         );
       }
     }
     _delayBakeUnlessSmooth(settings, input.delayBake);
-  });
+  }
 
   Future<void> handleScaleEnd(
     ScaleEndDetails details,
@@ -748,6 +846,10 @@ class _ViewportInputCoordinator {
     final isNavigation = !_isHandlerGesture;
     if (isNavigation && details.pointerCount > 0) return;
 
+    _cancelPendingPinch();
+    _touchMovedSincePinchEmit.clear();
+    _prevRawPinchFocal = null;
+    _prevSmoothPinchFocal = null;
     if (TransformCubit.tracePinchTransform) {
       logPinchEvent(
         'END updates=$_pinchUpdateCount ptr=${details.pointerCount}',

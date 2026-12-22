@@ -19,10 +19,13 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
   Offset? lastPosit;
   Offset? localPos;
   Offset? _cursorPos;
-  // OneNote-style hold-to-shape state (line/rect/circle/triangle, resizable while held)
+  Offset? _holdAnchorPos;
+  // OneNote-style hold-to-shape state (live-resizable while held).
   int? _snappedShapePointer;
   Offset? _snappedShapeAnchorDoc;
-  ShapeElement? _snappedShape;
+  String? _snappedShapeKind;
+  double? _snappedOvalAspect;
+  PadElement? _snappedShape;
 
   PenHandler(super.data);
 
@@ -42,7 +45,10 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
               : null,
         )
         .whereType<Renderer>()),
-    if (_snappedShape != null) ShapeRenderer(_snappedShape!),
+    if (_snappedShape case final shape?)
+      shape is ShapeElement
+          ? ShapeRenderer(shape)
+          : PolygonRenderer(shape as PolygonElement),
     if (_cursorPos != null && !(_hideCursorWhileDrawing && elements.isNotEmpty))
       PenCursor(ToolCursorData(data.property.strokeWidth, _cursorPos!)),
   ];
@@ -55,7 +61,10 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     _positionCheckTimer = null;
     _snappedShapePointer = null;
     _snappedShapeAnchorDoc = null;
+    _snappedShapeKind = null;
+    _snappedOvalAspect = null;
     _snappedShape = null;
+    _holdAnchorPos = null;
     elements.clear();
     _elementPoints.clear();
     lastPosition.clear();
@@ -68,7 +77,10 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     if (_snappedShapePointer == event.pointer) {
       _snappedShapePointer = null;
       _snappedShapeAnchorDoc = null;
+      _snappedShapeKind = null;
+      _snappedOvalAspect = null;
       _snappedShape = null;
+      _holdAnchorPos = null;
       isDrawing = false;
       _positionCheckTimer?.cancel();
       _positionCheckTimer = null;
@@ -101,7 +113,10 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
       final shape = _snappedShape!;
       _snappedShapePointer = null;
       _snappedShapeAnchorDoc = null;
+      _snappedShapeKind = null;
+      _snappedOvalAspect = null;
       _snappedShape = null;
+      _holdAnchorPos = null;
       lastPosition.remove(event.pointer);
       elements.remove(event.pointer);
       _elementPoints.remove(event.pointer);
@@ -321,20 +336,28 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     if (lastPosit == event.localPosition) return;
     // Update the current position with the new position of the pointer
     lastPosit = event.localPosition;
-    // Cancel any existing timer
-    _positionCheckTimer?.cancel();
-    // Hold ~650ms at the end of a stroke to snap into a live resizable shape
-    // (line, rectangle, circle, triangle — OneNote-style).
-    final holdMs = data.shapeDetectionEnabled
-        ? (data.shapeDetectionTime * 1000).round().clamp(350, 1200)
-        : 650;
-    _positionCheckTimer = Timer(
-      Duration(milliseconds: holdMs),
-      () {
-        if (!isDrawing) return;
-        _tryEnterSnappedShapeMode(event.pointer, context);
-      },
-    );
+    // Only reset the hold timer when the pointer moves more than a tiny
+    // tremor deadzone (6px), so natural hand wobble while holding at the end
+    // of a stroke still triggers shape snapping promptly.
+    final shouldRestartTimer =
+        _holdAnchorPos == null ||
+        _positionCheckTimer == null ||
+        !_positionCheckTimer!.isActive ||
+        (event.localPosition - _holdAnchorPos!).distance > 6.0;
+    if (shouldRestartTimer) {
+      _holdAnchorPos = event.localPosition;
+      _positionCheckTimer?.cancel();
+      final holdMs = data.shapeDetectionEnabled
+          ? (data.shapeDetectionTime * 1000).round().clamp(250, 900)
+          : 400;
+      _positionCheckTimer = Timer(
+        Duration(milliseconds: holdMs),
+        () {
+          if (!isDrawing) return;
+          _tryEnterSnappedShapeMode(event.pointer, context);
+        },
+      );
+    }
     // Call the addPoint function to add a point to the current brush stroke.
     addPoint(
       context.buildContext,
@@ -362,9 +385,335 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     return end;
   }
 
+  PolygonProperty get _polygonProperty => PolygonProperty(
+    strokeWidth: data.property.strokeWidth,
+    paint: data.property.paint,
+  );
+
+  List<PolygonPoint> _buildArrowPoints(
+    Offset tail,
+    Offset tip,
+    double cameraSize,
+  ) {
+    final seg = tip - tail;
+    final len = seg.distance;
+    if (len < 1) {
+      return [PolygonPoint(tail.dx, tail.dy), PolygonPoint(tip.dx, tip.dy)];
+    }
+    final ux = seg.dx / len;
+    final uy = seg.dy / len;
+    final headLen = (len * 0.22).clamp(12.0 / cameraSize, 42.0 / cameraSize);
+    const cosA = 0.8660254; // cos(30°)
+    const sinA = 0.5; // sin(30°)
+    final left = Offset(
+      tip.dx - headLen * (ux * cosA - uy * sinA),
+      tip.dy - headLen * (uy * cosA + ux * sinA),
+    );
+    final right = Offset(
+      tip.dx - headLen * (ux * cosA + uy * sinA),
+      tip.dy - headLen * (uy * cosA - ux * sinA),
+    );
+    return [
+      PolygonPoint(tail.dx, tail.dy),
+      PolygonPoint(tip.dx, tip.dy),
+      PolygonPoint(left.dx, left.dy),
+      PolygonPoint(tip.dx, tip.dy),
+      PolygonPoint(right.dx, right.dy),
+    ];
+  }
+
+  List<PolygonPoint> _buildDiamondPoints(
+    Offset center,
+    double halfW,
+    double halfH,
+  ) {
+    final top = PolygonPoint(center.dx, center.dy - halfH);
+    return [
+      top,
+      PolygonPoint(center.dx + halfW, center.dy),
+      PolygonPoint(center.dx, center.dy + halfH),
+      PolygonPoint(center.dx - halfW, center.dy),
+      top,
+    ];
+  }
+
+  List<PolygonPoint> _buildRegularPolygonPoints(
+    Offset center,
+    double radius,
+    int sides,
+  ) {
+    final pts = <PolygonPoint>[];
+    const startAngle = -pi / 2;
+    for (var i = 0; i < sides; i++) {
+      final a = startAngle + 2 * pi * i / sides;
+      pts.add(
+        PolygonPoint(center.dx + radius * cos(a), center.dy + radius * sin(a)),
+      );
+    }
+    pts.add(pts.first);
+    return pts;
+  }
+
+  List<PolygonPoint> _buildStarPoints(Offset center, double outerRadius) {
+    final innerRadius = outerRadius * 0.42;
+    final pts = <PolygonPoint>[];
+    const startAngle = -pi / 2;
+    for (var i = 0; i < 10; i++) {
+      final r = i.isEven ? outerRadius : innerRadius;
+      final a = startAngle + pi * i / 5;
+      pts.add(PolygonPoint(center.dx + r * cos(a), center.dy + r * sin(a)));
+    }
+    pts.add(pts.first);
+    return pts;
+  }
+
+  double _polylineLength(List<Offset> pts) {
+    double total = 0;
+    for (var i = 1; i < pts.length; i++) {
+      total += (pts[i] - pts[i - 1]).distance;
+    }
+    return total;
+  }
+
+  List<Offset> _resampleClosed(List<Offset> raw, int count) {
+    final closed = List<Offset>.from(raw);
+    if ((closed.last - closed.first).distance > 2.0) {
+      closed.add(closed.first);
+    }
+    final total = _polylineLength(closed);
+    if (total <= 0) return raw;
+    final step = total / count;
+    final out = <Offset>[closed.first];
+    double acc = 0;
+    int i = 1;
+    var prev = closed.first;
+    while (i < closed.length && out.length < count) {
+      final cur = closed[i];
+      final d = (cur - prev).distance;
+      if (acc + d >= step && d > 0) {
+        final t = (step - acc) / d;
+        final np = Offset(
+          prev.dx + t * (cur.dx - prev.dx),
+          prev.dy + t * (cur.dy - prev.dy),
+        );
+        out.add(np);
+        prev = np;
+        acc = 0;
+      } else {
+        acc += d;
+        prev = cur;
+        i++;
+      }
+    }
+    while (out.length < count) {
+      out.add(closed.last);
+    }
+    return out;
+  }
+
+  double _pointToSegmentDist(Offset p, Offset a, Offset b) {
+    final ab = b - a;
+    final lenSq = ab.dx * ab.dx + ab.dy * ab.dy;
+    if (lenSq < 1e-6) return (p - a).distance;
+    final t = (((p.dx - a.dx) * ab.dx + (p.dy - a.dy) * ab.dy) / lenSq).clamp(
+      0.0,
+      1.0,
+    );
+    final proj = Offset(a.dx + t * ab.dx, a.dy + t * ab.dy);
+    return (p - proj).distance;
+  }
+
+  void _rdpOpen(
+    List<Offset> pts,
+    int start,
+    int end,
+    double epsilon,
+    List<bool> keep,
+  ) {
+    if (end <= start + 1) return;
+    double maxDist = -1;
+    int maxIdx = start;
+    final a = pts[start];
+    final b = pts[end];
+    for (var i = start + 1; i < end; i++) {
+      final d = _pointToSegmentDist(pts[i], a, b);
+      if (d > maxDist) {
+        maxDist = d;
+        maxIdx = i;
+      }
+    }
+    if (maxDist > epsilon) {
+      keep[maxIdx] = true;
+      _rdpOpen(pts, start, maxIdx, epsilon, keep);
+      _rdpOpen(pts, maxIdx, end, epsilon, keep);
+    }
+  }
+
+  List<Offset> _simplifyClosedPolygon(List<Offset> resampled, double diag) {
+    if (resampled.length < 6) return resampled;
+    // Start at the point farthest from the centroid (likely a real corner).
+    double cx = 0, cy = 0;
+    for (final p in resampled) {
+      cx += p.dx;
+      cy += p.dy;
+    }
+    cx /= resampled.length;
+    cy /= resampled.length;
+    final center = Offset(cx, cy);
+    int farIdx = 0;
+    double farDist = -1;
+    for (var i = 0; i < resampled.length; i++) {
+      final d = (resampled[i] - center).distance;
+      if (d > farDist) {
+        farDist = d;
+        farIdx = i;
+      }
+    }
+    final rotated = <Offset>[
+      for (var i = 0; i < resampled.length; i++)
+        resampled[(farIdx + i) % resampled.length],
+      resampled[farIdx],
+    ];
+    final keep = List<bool>.filled(rotated.length, false);
+    keep[0] = true;
+    keep[rotated.length - 1] = true;
+    _rdpOpen(rotated, 0, rotated.length - 1, diag * 0.065, keep);
+    final raw = <Offset>[
+      for (var i = 0; i < rotated.length - 1; i++)
+        if (keep[i]) rotated[i],
+    ];
+    // Merge vertices that are too close together.
+    final minDist = diag * 0.12;
+    final merged = <Offset>[];
+    for (final p in raw) {
+      if (merged.isEmpty || (p - merged.last).distance >= minDist) {
+        merged.add(p);
+      }
+    }
+    if (merged.length > 2 && (merged.first - merged.last).distance < minDist) {
+      merged.removeLast();
+    }
+    // Iteratively drop nearly collinear vertices (turn angle < 30°).
+    bool changed = true;
+    while (changed && merged.length > 3) {
+      changed = false;
+      for (var i = 0; i < merged.length; i++) {
+        final prev = merged[(i - 1 + merged.length) % merged.length];
+        final cur = merged[i];
+        final next = merged[(i + 1) % merged.length];
+        final v1 = cur - prev;
+        final v2 = next - cur;
+        final denom = v1.distance * v2.distance;
+        if (denom < 1e-6) {
+          merged.removeAt(i);
+          changed = true;
+          break;
+        }
+        final cosTurn = ((v1.dx * v2.dx + v1.dy * v2.dy) / denom).clamp(
+          -1.0,
+          1.0,
+        );
+        if (cosTurn > 0.866) {
+          // Turn angle < 30° — collinear edge wobble.
+          merged.removeAt(i);
+          changed = true;
+          break;
+        }
+      }
+    }
+    return merged;
+  }
+
+  int _countSharpCorners(List<Offset> poly) {
+    int sharp = 0;
+    for (var i = 0; i < poly.length; i++) {
+      final prev = poly[(i - 1 + poly.length) % poly.length];
+      final cur = poly[i];
+      final next = poly[(i + 1) % poly.length];
+      final v1 = cur - prev;
+      final v2 = next - cur;
+      final denom = v1.distance * v2.distance;
+      if (denom < 1e-6) continue;
+      final cosTurn = ((v1.dx * v2.dx + v1.dy * v2.dy) / denom).clamp(
+        -1.0,
+        1.0,
+      );
+      // Turn angle > 48° counts as a sharp polygon corner.
+      if (cosTurn < 0.67) sharp++;
+    }
+    return sharp;
+  }
+
+  bool _isDiamondCorners(List<Offset> corners, Rect bbox) {
+    final midpoints = [
+      Offset(bbox.center.dx, bbox.top),
+      Offset(bbox.right, bbox.center.dy),
+      Offset(bbox.center.dx, bbox.bottom),
+      Offset(bbox.left, bbox.center.dy),
+    ];
+    final boxCorners = [
+      bbox.topLeft,
+      bbox.topRight,
+      bbox.bottomRight,
+      bbox.bottomLeft,
+    ];
+    double distToMids = 0;
+    double distToBox = 0;
+    for (final c in corners) {
+      distToMids += midpoints.map((m) => (c - m).distance).reduce(min);
+      distToBox += boxCorners.map((b) => (c - b).distance).reduce(min);
+    }
+    return distToMids < distToBox * 0.82;
+  }
+
+  int _angularCoverageBins(List<Offset> pts, Offset center) {
+    final bins = List<bool>.filled(12, false);
+    for (final p in pts) {
+      final a = atan2(p.dy - center.dy, p.dx - center.dx);
+      final idx = (((a + pi) / (2 * pi)) * 12).floor().clamp(0, 11);
+      bins[idx] = true;
+    }
+    return bins.where((b) => b).length;
+  }
+
+  int? _detectArrowTurnIndex(List<Offset> pts, double pathLen) {
+    final n = pts.length;
+    if (pathLen < 30.0 || n < 6) return null;
+    final start = pts.first;
+    final end = pts.last;
+    final minK = (n * 0.50).floor();
+    int bestK = -1;
+    double bestDot = -0.30; // require >= ~107° sharp reversal
+    for (var k = minK; k <= n - 2; k++) {
+      final tip = pts[k];
+      final shaft = tip - start;
+      final barb = end - tip;
+      final shaftLen = shaft.distance;
+      final barbLen = barb.distance;
+      if (shaftLen < 22.0 || barbLen < 8.0 || barbLen > shaftLen * 0.55) {
+        continue;
+      }
+      final cosAngle =
+          (shaft.dx * barb.dx + shaft.dy * barb.dy) / (shaftLen * barbLen);
+      if (cosAngle < bestDot) {
+        // Ensure shaft itself is reasonably straight.
+        double maxDev = 0;
+        for (var i = 1; i < k; i++) {
+          final d = _pointToSegmentDist(pts[i], start, tip);
+          if (d > maxDev) maxDev = d;
+        }
+        if (maxDev <= max(16.0, shaftLen * 0.18)) {
+          bestDot = cosAngle;
+          bestK = k;
+        }
+      }
+    }
+    return bestK >= 0 ? bestK : null;
+  }
+
   bool _tryEnterSnappedShapeMode(int pointer, EventContext context) {
     final element = elements[pointer];
-    if (element == null || points.length < 2 || points.length > 800) {
+    if (element == null || points.length < 2 || points.length > 1000) {
       return false;
     }
     final state = context.getState();
@@ -374,22 +723,22 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     final end = points.last;
     final seg = end - start;
     final len = seg.distance;
+    final pathLen = _polylineLength(points);
 
-    // 1. Check for a straight-ish line first (fast, generous tolerance).
-    if (len >= 15.0) {
+    // 1. Straight line (fast, forgiving tolerance).
+    if (len >= 14.0 && pathLen <= len * 1.32) {
       double maxDev = 0;
       for (final pt in points) {
-        final cross = ((pt.dx - start.dx) * seg.dy - (pt.dy - start.dy) * seg.dx)
-            .abs();
-        final dev = cross / len;
+        final dev = _pointToSegmentDist(pt, start, end);
         if (dev > maxDev) maxDev = dev;
       }
-      if (maxDev <= max(20.0, len * 0.25)) {
+      if (maxDev <= max(20.0, len * 0.22)) {
         final startDoc = transform.localToGlobal(start);
         final endDoc = _snapLineAngle(startDoc, transform.localToGlobal(end));
         _activateSnappedShape(
           pointer: pointer,
           anchorDoc: startDoc,
+          kind: 'line',
           shape: ShapeElement(
             id: createUniqueId(),
             firstPosition: startDoc.toPoint(),
@@ -407,96 +756,155 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
       }
     }
 
-    // 2. Otherwise use Butterfly's built-in unistroke recognizer for shapes
-    //    (rectangle, circle, triangle, line) — works even if shape detection
-    //    is turned off in tool settings, and stays live-resizable while held.
-    final recognized = recognizeUnistroke(points);
-    if (recognized == null) return false;
+    // 2. Single-stroke arrow (straight shaft + sharp barb hook at end).
+    final arrowIdx = _detectArrowTurnIndex(points, pathLen);
+    if (arrowIdx != null) {
+      final tailDoc = transform.localToGlobal(start);
+      final tipDoc = _snapLineAngle(
+        tailDoc,
+        transform.localToGlobal(points[arrowIdx]),
+      );
+      _activateSnappedShape(
+        pointer: pointer,
+        anchorDoc: tailDoc,
+        kind: 'arrow',
+        shape: PolygonElement(
+          id: createUniqueId(),
+          points: _buildArrowPoints(tailDoc, tipDoc, transform.size),
+          property: _polygonProperty,
+          collection: state.currentCollection,
+        ),
+        context: context,
+      );
+      return true;
+    }
+
+    // 3. Closed or nearly-closed shapes (forgiving open gap up to 45% diag).
+    final minX = points.map((p) => p.dx).reduce(min);
+    final maxX = points.map((p) => p.dx).reduce(max);
+    final minY = points.map((p) => p.dy).reduce(min);
+    final maxY = points.map((p) => p.dy).reduce(max);
+    final w = maxX - minX;
+    final h = maxY - minY;
+    final diag = sqrt(w * w + h * h);
+    final gap = len;
+    if (diag < 24.0 || (w < 14 && h < 14)) return false;
+
+    final isNearlyClosed =
+        pathLen >= diag * 1.50 && gap <= max(48.0, diag * 0.45);
+    final bbox = Rect.fromLTRB(minX, minY, maxX, maxY);
+    final center = bbox.center;
     final cursorDoc = transform.localToGlobal(end);
-    switch (recognized.name) {
-      case .line:
-        final startDoc = transform.localToGlobal(start);
-        final endDoc = _snapLineAngle(startDoc, cursorDoc);
-        _activateSnappedShape(
-          pointer: pointer,
-          anchorDoc: startDoc,
-          shape: ShapeElement(
-            id: createUniqueId(),
-            firstPosition: startDoc.toPoint(),
-            secondPosition: endDoc.toPoint(),
-            property: ShapeProperty(
-              shape: const LineShape(),
-              paint: data.property.paint,
-              strokeWidth: data.property.strokeWidth,
-            ),
-            collection: state.currentCollection,
-          ),
-          context: context,
-        );
-        return true;
-      case .rectangle:
-      case .triangle:
-        final minX = points.map((p) => p.dx).reduce(min);
-        final maxX = points.map((p) => p.dx).reduce(max);
-        final minY = points.map((p) => p.dy).reduce(min);
-        final maxY = points.map((p) => p.dy).reduce(max);
-        if (maxX - minX < 10 && maxY - minY < 10) return false;
-        final tl = transform.localToGlobal(Offset(minX, minY));
-        final tr = transform.localToGlobal(Offset(maxX, minY));
-        final bl = transform.localToGlobal(Offset(minX, maxY));
-        final br = transform.localToGlobal(Offset(maxX, maxY));
-        // Anchor the corner farthest from the pen tip so continuing to hold
-        // and drag smoothly resizes from where the user finished drawing.
-        final corners = [tl, tr, bl, br];
-        corners.sort(
-          (a, b) => (b - cursorDoc).distance.compareTo((a - cursorDoc).distance),
-        );
-        final anchorDoc = corners.first;
-        final shapeKind = recognized.name == .rectangle
-            ? const RectangleShape()
-            : const TriangleShape();
-        _activateSnappedShape(
-          pointer: pointer,
-          anchorDoc: anchorDoc,
-          shape: ShapeElement(
-            id: createUniqueId(),
-            firstPosition: anchorDoc.toPoint(),
-            secondPosition: cursorDoc.toPoint(),
-            property: ShapeProperty(
-              shape: shapeKind,
-              paint: data.property.paint,
-              strokeWidth: data.property.strokeWidth,
-            ),
-            collection: state.currentCollection,
-          ),
-          context: context,
-        );
-        return true;
-      case .circle:
-        final cx =
-            points.map((p) => p.dx).reduce((a, b) => a + b) / points.length;
-        final cy =
-            points.map((p) => p.dy).reduce((a, b) => a + b) / points.length;
-        final center = Offset(cx, cy);
-        final radius =
-            points.map((p) => (p - center).distance).reduce((a, b) => a + b) /
-            points.length;
-        if (radius < 6) return false;
+
+    if (isNearlyClosed) {
+      final closed = _resampleClosed(points, 64);
+      final poly = _simplifyClosedPolygon(closed, diag);
+      final sharpCorners = _countSharpCorners(poly);
+      final a = max(w / 2, 1.0);
+      final b = max(h / 2, 1.0);
+      double sumSq = 0;
+      for (final p in closed) {
+        final nx = (p.dx - center.dx) / a;
+        final ny = (p.dy - center.dy) / b;
+        final err = sqrt(nx * nx + ny * ny) - 1.0;
+        sumSq += err * err;
+      }
+      final ellipseRmse = sqrt(sumSq / closed.length);
+      final coverage = _angularCoverageBins(points, center);
+      final recognized = recognizeUnistroke(closed);
+
+      // 3a. 5-point star (via $1 recognizer on long self-intersecting stroke).
+      if (recognized?.name == .star && pathLen >= diag * 3.0) {
         final centerDoc = transform.localToGlobal(center);
-        final radiusDoc = radius / transform.size;
+        final radiusDoc = max(8.0 / transform.size, (w + h) / 4 / transform.size);
         _activateSnappedShape(
           pointer: pointer,
           anchorDoc: centerDoc,
+          kind: 'star',
+          shape: PolygonElement(
+            id: createUniqueId(),
+            points: _buildStarPoints(centerDoc, radiusDoc),
+            property: _polygonProperty,
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      }
+
+      // 3b. Triangle (3 simplified corners).
+      if (poly.length == 3 && coverage >= 7) {
+        _activateBoxShape(
+          pointer: pointer,
+          bbox: bbox,
+          cursorDoc: cursorDoc,
+          kind: 'triangle',
+          shapeKind: const TriangleShape(),
+          transform: transform,
+          collection: state.currentCollection,
+          context: context,
+        );
+        return true;
+      }
+
+      // 3c. Diamond or Rectangle / Square (4 simplified corners).
+      if (poly.length == 4 && coverage >= 8) {
+        if (_isDiamondCorners(poly, bbox)) {
+          final centerDoc = transform.localToGlobal(center);
+          final halfW = max(6.0 / transform.size, (w / 2) / transform.size);
+          final halfH = max(6.0 / transform.size, (h / 2) / transform.size);
+          _activateSnappedShape(
+            pointer: pointer,
+            anchorDoc: centerDoc,
+            kind: 'diamond',
+            shape: PolygonElement(
+              id: createUniqueId(),
+              points: _buildDiamondPoints(centerDoc, halfW, halfH),
+              property: _polygonProperty,
+              collection: state.currentCollection,
+            ),
+            context: context,
+          );
+          return true;
+        }
+        // Gently square near-squares (aspect 0.84..1.19).
+        final aspect = h > 0 ? w / h : 1.0;
+        final rectBbox = (aspect >= 0.84 && aspect <= 1.19)
+            ? Rect.fromCenter(center: center, width: (w + h) / 2, height: (w + h) / 2)
+            : bbox;
+        _activateBoxShape(
+          pointer: pointer,
+          bbox: rectBbox,
+          cursorDoc: cursorDoc,
+          kind: 'rectangle',
+          shapeKind: const RectangleShape(),
+          transform: transform,
+          collection: state.currentCollection,
+          context: context,
+        );
+        return true;
+      }
+
+      // 3d. Circle / Oval (very forgiving for shaky/open hand-drawn circles!).
+      if (ellipseRmse <= 0.24 && sharpCorners <= 2 && coverage >= 8) {
+        final aspect = h > 0 ? w / h : 1.0;
+        final centerDoc = transform.localToGlobal(center);
+        final isCircle = aspect >= 0.76 && aspect <= 1.32;
+        final rxDoc = isCircle
+            ? ((w + h) / 4) / transform.size
+            : (w / 2) / transform.size;
+        final ryDoc = isCircle
+            ? rxDoc
+            : (h / 2) / transform.size;
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: centerDoc,
+          kind: isCircle ? 'circle' : 'oval',
+          ovalAspect: isCircle ? null : aspect,
           shape: ShapeElement(
             id: createUniqueId(),
-            firstPosition: Offset(
-              centerDoc.dx - radiusDoc,
-              centerDoc.dy - radiusDoc,
-            ).toPoint(),
-            secondPosition: Offset(
-              centerDoc.dx + radiusDoc,
-              centerDoc.dy + radiusDoc,
-            ).toPoint(),
+            firstPosition: Offset(centerDoc.dx - rxDoc, centerDoc.dy - ryDoc).toPoint(),
+            secondPosition: Offset(centerDoc.dx + rxDoc, centerDoc.dy + ryDoc).toPoint(),
             property: ShapeProperty(
               shape: const CircleShape(),
               paint: data.property.paint,
@@ -507,20 +915,170 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
           context: context,
         );
         return true;
-      default:
-        return false;
+      }
+
+      // 3e. Pentagon (5 corners) & Hexagon (6 corners).
+      if (poly.length == 5 && coverage >= 8) {
+        final centerDoc = transform.localToGlobal(center);
+        final radiusDoc = max(8.0 / transform.size, (w + h) / 4 / transform.size);
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: centerDoc,
+          kind: 'pentagon',
+          shape: PolygonElement(
+            id: createUniqueId(),
+            points: _buildRegularPolygonPoints(centerDoc, radiusDoc, 5),
+            property: _polygonProperty,
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      }
+      if (poly.length == 6 && coverage >= 9) {
+        final centerDoc = transform.localToGlobal(center);
+        final radiusDoc = max(8.0 / transform.size, (w + h) / 4 / transform.size);
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: centerDoc,
+          kind: 'hexagon',
+          shape: PolygonElement(
+            id: createUniqueId(),
+            points: _buildRegularPolygonPoints(centerDoc, radiusDoc, 6),
+            property: _polygonProperty,
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      }
+
+      // 3f. Fallback to Butterfly's built-in $1 recognizer on the virtually-closed stroke.
+      if (recognized != null && coverage >= 8) {
+        switch (recognized.name) {
+          case .rectangle:
+            _activateBoxShape(
+              pointer: pointer,
+              bbox: bbox,
+              cursorDoc: cursorDoc,
+              kind: 'rectangle',
+              shapeKind: const RectangleShape(),
+              transform: transform,
+              collection: state.currentCollection,
+              context: context,
+            );
+            return true;
+          case .triangle:
+            _activateBoxShape(
+              pointer: pointer,
+              bbox: bbox,
+              cursorDoc: cursorDoc,
+              kind: 'triangle',
+              shapeKind: const TriangleShape(),
+              transform: transform,
+              collection: state.currentCollection,
+              context: context,
+            );
+            return true;
+          case .circle:
+            final centerDoc = transform.localToGlobal(center);
+            final radiusDoc = max(6.0 / transform.size, ((w + h) / 4) / transform.size);
+            _activateSnappedShape(
+              pointer: pointer,
+              anchorDoc: centerDoc,
+              kind: 'circle',
+              shape: ShapeElement(
+                id: createUniqueId(),
+                firstPosition: Offset(centerDoc.dx - radiusDoc, centerDoc.dy - radiusDoc).toPoint(),
+                secondPosition: Offset(centerDoc.dx + radiusDoc, centerDoc.dy + radiusDoc).toPoint(),
+                property: ShapeProperty(
+                  shape: const CircleShape(),
+                  paint: data.property.paint,
+                  strokeWidth: data.property.strokeWidth,
+                ),
+                collection: state.currentCollection,
+              ),
+              context: context,
+            );
+            return true;
+          case .star:
+            final centerDoc = transform.localToGlobal(center);
+            final radiusDoc = max(8.0 / transform.size, (w + h) / 4 / transform.size);
+            _activateSnappedShape(
+              pointer: pointer,
+              anchorDoc: centerDoc,
+              kind: 'star',
+              shape: PolygonElement(
+                id: createUniqueId(),
+                points: _buildStarPoints(centerDoc, radiusDoc),
+                property: _polygonProperty,
+                collection: state.currentCollection,
+              ),
+              context: context,
+            );
+            return true;
+          default:
+            break;
+        }
+      }
     }
+
+    return false;
+  }
+
+  void _activateBoxShape({
+    required int pointer,
+    required Rect bbox,
+    required Offset cursorDoc,
+    required String kind,
+    required PathShape shapeKind,
+    required CameraTransform transform,
+    required String collection,
+    required EventContext context,
+  }) {
+    final corners = [
+      transform.localToGlobal(bbox.topLeft),
+      transform.localToGlobal(bbox.topRight),
+      transform.localToGlobal(bbox.bottomLeft),
+      transform.localToGlobal(bbox.bottomRight),
+    ];
+    corners.sort(
+      (a, b) => (b - cursorDoc).distance.compareTo((a - cursorDoc).distance),
+    );
+    final anchorDoc = corners.first;
+    _activateSnappedShape(
+      pointer: pointer,
+      anchorDoc: anchorDoc,
+      kind: kind,
+      shape: ShapeElement(
+        id: createUniqueId(),
+        firstPosition: anchorDoc.toPoint(),
+        secondPosition: cursorDoc.toPoint(),
+        property: ShapeProperty(
+          shape: shapeKind,
+          paint: data.property.paint,
+          strokeWidth: data.property.strokeWidth,
+        ),
+        collection: collection,
+      ),
+      context: context,
+    );
   }
 
   void _activateSnappedShape({
     required int pointer,
     required Offset anchorDoc,
-    required ShapeElement shape,
+    required String kind,
+    double? ovalAspect,
+    required PadElement shape,
     required EventContext context,
   }) {
     _snappedShapePointer = pointer;
     _snappedShapeAnchorDoc = anchorDoc;
+    _snappedShapeKind = kind;
+    _snappedOvalAspect = ovalAspect;
     _snappedShape = shape;
+    _holdAnchorPos = null;
     elements.remove(pointer);
     _elementPoints.remove(pointer);
     points.clear();
@@ -530,28 +1088,89 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
   void _updateSnappedShape(Offset localPos, EventContext context) {
     final anchorDoc = _snappedShapeAnchorDoc;
     final shape = _snappedShape;
-    if (anchorDoc == null || shape == null) return;
+    final kind = _snappedShapeKind;
+    if (anchorDoc == null || shape == null || kind == null) return;
     final transform = context.getCameraTransform();
     final cursorDoc = transform.localToGlobal(localPos);
-    final kind = shape.property.shape;
-    if (kind is LineShape) {
-      final endDoc = _snapLineAngle(anchorDoc, cursorDoc);
-      _snappedShape = shape.copyWith(secondPosition: endDoc.toPoint());
-    } else if (kind is CircleShape) {
-      final radiusDoc = max(2.0 / transform.size, (cursorDoc - anchorDoc).distance);
-      _snappedShape = shape.copyWith(
-        firstPosition: Offset(
-          anchorDoc.dx - radiusDoc,
-          anchorDoc.dy - radiusDoc,
-        ).toPoint(),
-        secondPosition: Offset(
-          anchorDoc.dx + radiusDoc,
-          anchorDoc.dy + radiusDoc,
-        ).toPoint(),
-      );
-    } else {
-      // Rectangle / Triangle: resize between anchor corner and current cursor.
-      _snappedShape = shape.copyWith(secondPosition: cursorDoc.toPoint());
+    switch (kind) {
+      case 'line':
+        final endDoc = _snapLineAngle(anchorDoc, cursorDoc);
+        _snappedShape = (shape as ShapeElement).copyWith(
+          secondPosition: endDoc.toPoint(),
+        );
+      case 'arrow':
+        final tipDoc = _snapLineAngle(anchorDoc, cursorDoc);
+        _snappedShape = (shape as PolygonElement).copyWith(
+          points: _buildArrowPoints(anchorDoc, tipDoc, transform.size),
+        );
+      case 'circle':
+        final radiusDoc = max(
+          2.0 / transform.size,
+          (cursorDoc - anchorDoc).distance,
+        );
+        _snappedShape = (shape as ShapeElement).copyWith(
+          firstPosition: Offset(
+            anchorDoc.dx - radiusDoc,
+            anchorDoc.dy - radiusDoc,
+          ).toPoint(),
+          secondPosition: Offset(
+            anchorDoc.dx + radiusDoc,
+            anchorDoc.dy + radiusDoc,
+          ).toPoint(),
+        );
+      case 'oval':
+        final aspect = _snappedOvalAspect ?? 1.0;
+        final dx = (cursorDoc.dx - anchorDoc.dx).abs();
+        final dy = (cursorDoc.dy - anchorDoc.dy).abs();
+        final minR = 2.0 / transform.size;
+        final rxDoc = max(minR, max(dx, dy * aspect));
+        final ryDoc = max(minR, rxDoc / aspect);
+        _snappedShape = (shape as ShapeElement).copyWith(
+          firstPosition: Offset(
+            anchorDoc.dx - rxDoc,
+            anchorDoc.dy - ryDoc,
+          ).toPoint(),
+          secondPosition: Offset(
+            anchorDoc.dx + rxDoc,
+            anchorDoc.dy + ryDoc,
+          ).toPoint(),
+        );
+      case 'diamond':
+        final minR = 4.0 / transform.size;
+        final halfW = max(minR, (cursorDoc.dx - anchorDoc.dx).abs());
+        final halfH = max(minR, (cursorDoc.dy - anchorDoc.dy).abs());
+        _snappedShape = (shape as PolygonElement).copyWith(
+          points: _buildDiamondPoints(anchorDoc, halfW, halfH),
+        );
+      case 'pentagon':
+        final radiusDoc = max(
+          6.0 / transform.size,
+          (cursorDoc - anchorDoc).distance,
+        );
+        _snappedShape = (shape as PolygonElement).copyWith(
+          points: _buildRegularPolygonPoints(anchorDoc, radiusDoc, 5),
+        );
+      case 'hexagon':
+        final radiusDoc = max(
+          6.0 / transform.size,
+          (cursorDoc - anchorDoc).distance,
+        );
+        _snappedShape = (shape as PolygonElement).copyWith(
+          points: _buildRegularPolygonPoints(anchorDoc, radiusDoc, 6),
+        );
+      case 'star':
+        final radiusDoc = max(
+          6.0 / transform.size,
+          (cursorDoc - anchorDoc).distance,
+        );
+        _snappedShape = (shape as PolygonElement).copyWith(
+          points: _buildStarPoints(anchorDoc, radiusDoc),
+        );
+      default:
+        // Rectangle / Triangle: resize between anchor corner and current cursor.
+        _snappedShape = (shape as ShapeElement).copyWith(
+          secondPosition: cursorDoc.toPoint(),
+        );
     }
     context.refreshForegrounds();
   }
