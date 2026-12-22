@@ -19,10 +19,10 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
   Offset? lastPosit;
   Offset? localPos;
   Offset? _cursorPos;
-  // OneNote-style hold-to-straight-line state (draggable while held)
-  int? _snappedLinePointer;
-  Offset? _snappedLineStartDoc;
-  ShapeElement? _snappedLine;
+  // OneNote-style hold-to-shape state (line/rect/circle/triangle, resizable while held)
+  int? _snappedShapePointer;
+  Offset? _snappedShapeAnchorDoc;
+  ShapeElement? _snappedShape;
 
   PenHandler(super.data);
 
@@ -42,7 +42,7 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
               : null,
         )
         .whereType<Renderer>()),
-    if (_snappedLine != null) ShapeRenderer(_snappedLine!),
+    if (_snappedShape != null) ShapeRenderer(_snappedShape!),
     if (_cursorPos != null && !(_hideCursorWhileDrawing && elements.isNotEmpty))
       PenCursor(ToolCursorData(data.property.strokeWidth, _cursorPos!)),
   ];
@@ -53,9 +53,9 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     submitElements(bloc, elements.keys.toList());
     _positionCheckTimer?.cancel();
     _positionCheckTimer = null;
-    _snappedLinePointer = null;
-    _snappedLineStartDoc = null;
-    _snappedLine = null;
+    _snappedShapePointer = null;
+    _snappedShapeAnchorDoc = null;
+    _snappedShape = null;
     elements.clear();
     _elementPoints.clear();
     lastPosition.clear();
@@ -65,10 +65,10 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
 
   @override
   void onPointerCancel(PointerCancelEvent event, EventContext context) {
-    if (_snappedLinePointer == event.pointer) {
-      _snappedLinePointer = null;
-      _snappedLineStartDoc = null;
-      _snappedLine = null;
+    if (_snappedShapePointer == event.pointer) {
+      _snappedShapePointer = null;
+      _snappedShapeAnchorDoc = null;
+      _snappedShape = null;
       isDrawing = false;
       _positionCheckTimer?.cancel();
       _positionCheckTimer = null;
@@ -97,11 +97,11 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     // Cancel the timer when the pointer is lifted, preventing shape detection
     _positionCheckTimer?.cancel();
     _positionCheckTimer = null;
-    if (_snappedLinePointer == event.pointer && _snappedLine != null) {
-      final line = _snappedLine!;
-      _snappedLinePointer = null;
-      _snappedLineStartDoc = null;
-      _snappedLine = null;
+    if (_snappedShapePointer == event.pointer && _snappedShape != null) {
+      final shape = _snappedShape!;
+      _snappedShapePointer = null;
+      _snappedShapeAnchorDoc = null;
+      _snappedShape = null;
       lastPosition.remove(event.pointer);
       elements.remove(event.pointer);
       _elementPoints.remove(event.pointer);
@@ -110,7 +110,7 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
       final bloc = context.getDocumentBloc();
       bloc.add(
         ElementsCreated(
-          [line],
+          [shape],
           pageName: bloc.state.pageName,
           layer: bloc.state.currentLayer,
         ),
@@ -313,8 +313,8 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
   void onPointerMove(PointerMoveEvent event, EventContext context) {
     _cursorPos = event.localPosition;
     if (!isDrawing) return;
-    if (_snappedLinePointer == event.pointer && _snappedLine != null) {
-      _updateSnappedLineEndpoint(event.localPosition, context);
+    if (_snappedShapePointer == event.pointer && _snappedShape != null) {
+      _updateSnappedShape(event.localPosition, context);
       return;
     }
     // Check if the pointer has not moved
@@ -323,8 +323,8 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     lastPosit = event.localPosition;
     // Cancel any existing timer
     _positionCheckTimer?.cancel();
-    // Hold ~650ms at the end of a stroke to snap into a live draggable line
-    // (OneNote-style) or run shape detection if enabled.
+    // Hold ~650ms at the end of a stroke to snap into a live resizable shape
+    // (line, rectangle, circle, triangle — OneNote-style).
     final holdMs = data.shapeDetectionEnabled
         ? (data.shapeDetectionTime * 1000).round().clamp(350, 1200)
         : 650;
@@ -332,8 +332,7 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
       Duration(milliseconds: holdMs),
       () {
         if (!isDrawing) return;
-        if (_tryEnterSnappedLineMode(event.pointer, context)) return;
-        _tickShapeDetection(event.pointer, context, event.localPosition);
+        _tryEnterSnappedShapeMode(event.pointer, context);
       },
     );
     // Call the addPoint function to add a point to the current brush stroke.
@@ -363,57 +362,197 @@ class PenHandler extends Handler<PenTool> with ColoredHandler {
     return end;
   }
 
-  bool _tryEnterSnappedLineMode(int pointer, EventContext context) {
+  bool _tryEnterSnappedShapeMode(int pointer, EventContext context) {
     final element = elements[pointer];
-    if (element == null || points.length < 2) return false;
+    if (element == null || points.length < 2 || points.length > 800) {
+      return false;
+    }
+    final state = context.getState();
+    if (state == null) return false;
+    final transform = context.getCameraTransform();
     final start = points.first;
     final end = points.last;
     final seg = end - start;
     final len = seg.distance;
-    if (len < 15.0) return false;
-    // Check max perpendicular distance from the chord so curvy scribbles
-    // still stay freehand / go to shape detection.
-    double maxDev = 0;
-    for (final pt in points) {
-      final cross = ((pt.dx - start.dx) * seg.dy - (pt.dy - start.dy) * seg.dx)
-          .abs();
-      final dev = cross / len;
-      if (dev > maxDev) maxDev = dev;
-    }
-    if (maxDev > max(20.0, len * 0.25)) return false;
 
-    final state = context.getState();
-    if (state == null) return false;
-    final transform = context.getCameraTransform();
-    final startDoc = transform.localToGlobal(start);
-    final endDoc = _snapLineAngle(startDoc, transform.localToGlobal(end));
-    _snappedLinePointer = pointer;
-    _snappedLineStartDoc = startDoc;
-    _snappedLine = ShapeElement(
-      id: createUniqueId(),
-      firstPosition: startDoc.toPoint(),
-      secondPosition: endDoc.toPoint(),
-      property: ShapeProperty(
-        shape: const LineShape(),
-        paint: data.property.paint,
-        strokeWidth: data.property.strokeWidth,
-      ),
-      collection: state.currentCollection,
-    );
+    // 1. Check for a straight-ish line first (fast, generous tolerance).
+    if (len >= 15.0) {
+      double maxDev = 0;
+      for (final pt in points) {
+        final cross = ((pt.dx - start.dx) * seg.dy - (pt.dy - start.dy) * seg.dx)
+            .abs();
+        final dev = cross / len;
+        if (dev > maxDev) maxDev = dev;
+      }
+      if (maxDev <= max(20.0, len * 0.25)) {
+        final startDoc = transform.localToGlobal(start);
+        final endDoc = _snapLineAngle(startDoc, transform.localToGlobal(end));
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: startDoc,
+          shape: ShapeElement(
+            id: createUniqueId(),
+            firstPosition: startDoc.toPoint(),
+            secondPosition: endDoc.toPoint(),
+            property: ShapeProperty(
+              shape: const LineShape(),
+              paint: data.property.paint,
+              strokeWidth: data.property.strokeWidth,
+            ),
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      }
+    }
+
+    // 2. Otherwise use Butterfly's built-in unistroke recognizer for shapes
+    //    (rectangle, circle, triangle, line) — works even if shape detection
+    //    is turned off in tool settings, and stays live-resizable while held.
+    final recognized = recognizeUnistroke(points);
+    if (recognized == null) return false;
+    final cursorDoc = transform.localToGlobal(end);
+    switch (recognized.name) {
+      case .line:
+        final startDoc = transform.localToGlobal(start);
+        final endDoc = _snapLineAngle(startDoc, cursorDoc);
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: startDoc,
+          shape: ShapeElement(
+            id: createUniqueId(),
+            firstPosition: startDoc.toPoint(),
+            secondPosition: endDoc.toPoint(),
+            property: ShapeProperty(
+              shape: const LineShape(),
+              paint: data.property.paint,
+              strokeWidth: data.property.strokeWidth,
+            ),
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      case .rectangle:
+      case .triangle:
+        final minX = points.map((p) => p.dx).reduce(min);
+        final maxX = points.map((p) => p.dx).reduce(max);
+        final minY = points.map((p) => p.dy).reduce(min);
+        final maxY = points.map((p) => p.dy).reduce(max);
+        if (maxX - minX < 10 && maxY - minY < 10) return false;
+        final tl = transform.localToGlobal(Offset(minX, minY));
+        final tr = transform.localToGlobal(Offset(maxX, minY));
+        final bl = transform.localToGlobal(Offset(minX, maxY));
+        final br = transform.localToGlobal(Offset(maxX, maxY));
+        // Anchor the corner farthest from the pen tip so continuing to hold
+        // and drag smoothly resizes from where the user finished drawing.
+        final corners = [tl, tr, bl, br];
+        corners.sort(
+          (a, b) => (b - cursorDoc).distance.compareTo((a - cursorDoc).distance),
+        );
+        final anchorDoc = corners.first;
+        final shapeKind = recognized.name == .rectangle
+            ? const RectangleShape()
+            : const TriangleShape();
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: anchorDoc,
+          shape: ShapeElement(
+            id: createUniqueId(),
+            firstPosition: anchorDoc.toPoint(),
+            secondPosition: cursorDoc.toPoint(),
+            property: ShapeProperty(
+              shape: shapeKind,
+              paint: data.property.paint,
+              strokeWidth: data.property.strokeWidth,
+            ),
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      case .circle:
+        final cx =
+            points.map((p) => p.dx).reduce((a, b) => a + b) / points.length;
+        final cy =
+            points.map((p) => p.dy).reduce((a, b) => a + b) / points.length;
+        final center = Offset(cx, cy);
+        final radius =
+            points.map((p) => (p - center).distance).reduce((a, b) => a + b) /
+            points.length;
+        if (radius < 6) return false;
+        final centerDoc = transform.localToGlobal(center);
+        final radiusDoc = radius / transform.size;
+        _activateSnappedShape(
+          pointer: pointer,
+          anchorDoc: centerDoc,
+          shape: ShapeElement(
+            id: createUniqueId(),
+            firstPosition: Offset(
+              centerDoc.dx - radiusDoc,
+              centerDoc.dy - radiusDoc,
+            ).toPoint(),
+            secondPosition: Offset(
+              centerDoc.dx + radiusDoc,
+              centerDoc.dy + radiusDoc,
+            ).toPoint(),
+            property: ShapeProperty(
+              shape: const CircleShape(),
+              paint: data.property.paint,
+              strokeWidth: data.property.strokeWidth,
+            ),
+            collection: state.currentCollection,
+          ),
+          context: context,
+        );
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void _activateSnappedShape({
+    required int pointer,
+    required Offset anchorDoc,
+    required ShapeElement shape,
+    required EventContext context,
+  }) {
+    _snappedShapePointer = pointer;
+    _snappedShapeAnchorDoc = anchorDoc;
+    _snappedShape = shape;
     elements.remove(pointer);
     _elementPoints.remove(pointer);
     points.clear();
     context.refreshForegrounds();
-    return true;
   }
 
-  void _updateSnappedLineEndpoint(Offset localPos, EventContext context) {
-    final startDoc = _snappedLineStartDoc;
-    final line = _snappedLine;
-    if (startDoc == null || line == null) return;
+  void _updateSnappedShape(Offset localPos, EventContext context) {
+    final anchorDoc = _snappedShapeAnchorDoc;
+    final shape = _snappedShape;
+    if (anchorDoc == null || shape == null) return;
     final transform = context.getCameraTransform();
-    final endDoc = _snapLineAngle(startDoc, transform.localToGlobal(localPos));
-    _snappedLine = line.copyWith(secondPosition: endDoc.toPoint());
+    final cursorDoc = transform.localToGlobal(localPos);
+    final kind = shape.property.shape;
+    if (kind is LineShape) {
+      final endDoc = _snapLineAngle(anchorDoc, cursorDoc);
+      _snappedShape = shape.copyWith(secondPosition: endDoc.toPoint());
+    } else if (kind is CircleShape) {
+      final radiusDoc = max(2.0 / transform.size, (cursorDoc - anchorDoc).distance);
+      _snappedShape = shape.copyWith(
+        firstPosition: Offset(
+          anchorDoc.dx - radiusDoc,
+          anchorDoc.dy - radiusDoc,
+        ).toPoint(),
+        secondPosition: Offset(
+          anchorDoc.dx + radiusDoc,
+          anchorDoc.dy + radiusDoc,
+        ).toPoint(),
+      );
+    } else {
+      // Rectangle / Triangle: resize between anchor corner and current cursor.
+      _snappedShape = shape.copyWith(secondPosition: cursorDoc.toPoint());
+    }
     context.refreshForegrounds();
   }
 
